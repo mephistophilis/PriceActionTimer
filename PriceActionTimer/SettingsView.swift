@@ -10,6 +10,18 @@ import SwiftUI
 import AppKit
 #endif
 
+private enum SettingsSelection: Hashable {
+    case timer(UUID)
+    case general
+    case sound
+    case overlay
+
+    var timerID: UUID? {
+        if case .timer(let id) = self { return id }
+        return nil
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var timerStore: TimerStore
     @ObservedObject var overlaySettings: CountdownOverlaySettings
@@ -17,55 +29,78 @@ struct SettingsView: View {
     @ObservedObject var launchAtLogin: LaunchAtLoginController
     var previewCountdown: () -> Void = {}
     var previewSound: (String) -> Void = { _ in }
-    @State private var selection: UUID?
+    @State private var selection: SettingsSelection?
     @State private var pendingDeletion: [TimerProfile]?
     @State private var connectedScreens: [OverlayScreenDescriptor] = CountdownOverlayController.connectedScreens()
     private let controlWidth: CGFloat = 220
 
+    private var selectedTimerID: UUID? {
+        selection?.timerID
+    }
+
     var body: some View {
         NavigationSplitView {
             List(selection: $selection) {
-                ForEach(timerStore.profiles) { profile in
-                    SettingsListRow(
-                        profile: profile,
-                        isEnabled: profile.isEnabled
-                    )
-                    .contentShape(Rectangle())
-                    .tag(profile.id)
-                    .highPriorityGesture(
-                        TapGesture(count: 2).onEnded {
-                            selection = profile.id
-                            timerStore.enableProfile(profile.id)
-                        }
-                    )
-                    .contextMenu {
+                Section("Timers") {
+                    if timerStore.profiles.isEmpty {
                         Button {
-                            cloneTimer(profileID: profile.id)
+                            addAndSelectTimer()
                         } label: {
-                            Label("Clone", systemImage: "doc.on.doc")
+                            Label("New timer", systemImage: "plus")
+                                .foregroundStyle(.secondary)
                         }
-                        Button(role: .destructive) {
-                            requestDeletion(profileIDs: [profile.id])
-                        } label: {
-                            Label("Delete", systemImage: "trash")
+                        .buttonStyle(.plain)
+                    } else {
+                        ForEach(timerStore.profiles) { profile in
+                            SettingsListRow(
+                                profile: profile,
+                                isEnabled: profile.isEnabled
+                            )
+                            .contentShape(Rectangle())
+                            .tag(SettingsSelection.timer(profile.id))
+                            .highPriorityGesture(
+                                TapGesture(count: 2).onEnded {
+                                    selection = .timer(profile.id)
+                                    timerStore.enableProfile(profile.id)
+                                }
+                            )
+                            .contextMenu {
+                                Button {
+                                    cloneTimer(profileID: profile.id)
+                                } label: {
+                                    Label("Clone", systemImage: "doc.on.doc")
+                                }
+                                Button(role: .destructive) {
+                                    requestDeletion(profileIDs: [profile.id])
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                            }
+                        }
+                        .onDelete { offsets in
+                            let ids = timerStore.profiles.enumerated().compactMap {
+                                offsets.contains($0.offset) ? $0.element.id : nil
+                            }
+                            requestDeletion(profileIDs: Set(ids))
                         }
                     }
                 }
-                .onDelete { offsets in
-                    let ids = timerStore.profiles.enumerated().compactMap {
-                        offsets.contains($0.offset) ? $0.element.id : nil
-                    }
-                    requestDeletion(profileIDs: Set(ids))
+
+                Section("App Settings") {
+                    Label("General", systemImage: "gearshape")
+                        .tag(SettingsSelection.general)
+                    Label("Sound", systemImage: "speaker.wave.2")
+                        .tag(SettingsSelection.sound)
+                    Label("Desktop Countdown", systemImage: "rectangle.on.rectangle")
+                        .tag(SettingsSelection.overlay)
                 }
             }
-            .frame(minWidth: 220)
-            .navigationTitle("Timers")
+            .frame(minWidth: 230)
+            .navigationTitle("Settings")
             .toolbar {
                 ToolbarItem {
                     Button {
-                        let previousSelection = selection
-                        timerStore.addProfile()
-                        selection = timerStore.profiles.last?.id ?? previousSelection
+                        addAndSelectTimer()
                     } label: {
                         Label("New timer", systemImage: "plus")
                     }
@@ -73,53 +108,29 @@ struct SettingsView: View {
                 }
                 ToolbarItemGroup(placement: .navigation) {
                     Button {
-                        if let selection {
-                            cloneTimer(profileID: selection)
+                        if let timerID = selectedTimerID {
+                            cloneTimer(profileID: timerID)
                         }
                     } label: {
                         Label("Clone", systemImage: "doc.on.doc")
                     }
                     .labelStyle(.iconOnly)
-                    .disabled(selection == nil)
+                    .disabled(selectedTimerID == nil)
                     .help("Clone selected timer")
                     Button(role: .destructive) {
-                        if let selection {
-                            requestDeletion(profileIDs: [selection])
+                        if let timerID = selectedTimerID {
+                            requestDeletion(profileIDs: [timerID])
                         }
                     } label: {
                         Label("Delete", systemImage: "trash")
                     }
                     .labelStyle(.iconOnly)
-                    .disabled(selection == nil)
+                    .disabled(selectedTimerID == nil)
                     .help("Delete selected timer")
                 }
             }
         } detail: {
-            if let binding = binding(for: selection) {
-                detailEditor(for: binding)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        generalSettings
-                        soundSettingsCard
-                        desktopCountdownSettings
-                        VStack(spacing: 12) {
-                            Text(timerStore.profiles.isEmpty ? "No timers" : "Select a timer on the left to edit")
-                                .font(.title3)
-                                .foregroundStyle(.secondary)
-                            if timerStore.profiles.isEmpty {
-                                Button("New timer") {
-                                    timerStore.addProfile()
-                                    ensureSelection()
-                                }
-                            }
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 160)
-                    }
-                    .padding(20)
-                }
-                .navigationTitle("Settings")
-            }
+            detailContent
         }
         .alert(
             pendingDeletion?.count == 1 ? "Delete timer?" : "Delete timers?",
@@ -148,7 +159,81 @@ struct SettingsView: View {
             connectedScreens = CountdownOverlayController.connectedScreens()
         }
         .onChange(of: timerStore.profiles) { _, _ in ensureSelection() }
-        .frame(minWidth: 740, minHeight: 520)
+        .frame(minWidth: 740, minHeight: 500)
+    }
+
+    @ViewBuilder
+    private var detailContent: some View {
+        switch selection {
+        case .timer(let id):
+            if let binding = binding(for: id) {
+                timerDetailEditor(for: binding)
+            } else {
+                emptyDetailView
+            }
+        case .general:
+            appSettingsContainer(
+                title: "General",
+                scopeNote: "Applies to the PriceActionTimer app."
+            ) {
+                generalSettings
+            }
+        case .sound:
+            appSettingsContainer(
+                title: "Sound",
+                scopeNote: "Shared across all timers."
+            ) {
+                soundSettingsCard
+            }
+        case .overlay:
+            appSettingsContainer(
+                title: "Desktop Countdown",
+                scopeNote: "Applies to whichever timer is currently enabled."
+            ) {
+                desktopCountdownSettings
+            }
+        case nil:
+            emptyDetailView
+        }
+    }
+
+    private func appSettingsContainer<Content: View>(
+        title: String,
+        scopeNote: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 6) {
+                    Image(systemName: "globe")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(scopeNote)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 4)
+
+                content()
+            }
+            .padding(20)
+        }
+        .navigationTitle(title)
+    }
+
+    private var emptyDetailView: some View {
+        VStack(spacing: 12) {
+            Text(timerStore.profiles.isEmpty ? "No timers" : "Select a timer or app setting on the left")
+                .font(.title3)
+                .foregroundStyle(.secondary)
+            if timerStore.profiles.isEmpty {
+                Button("New timer") {
+                    addAndSelectTimer()
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .navigationTitle("Settings")
     }
 
     private var generalSettings: some View {
@@ -340,22 +425,28 @@ struct SettingsView: View {
         )
     }
 
-    private func detailEditor(for profile: Binding<TimerProfile>) -> some View {
+    private func timerDetailEditor(for profile: Binding<TimerProfile>) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                generalSettings
-                soundSettingsCard
-                desktopCountdownSettings
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 6) {
+                    Image(systemName: "clock")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("Settings below apply only to this timer.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 4)
 
                 SettingsCard(title: "Status", systemImage: "sparkles") {
-                    SettingsRow(title: "Enabled") {
+                    SettingsRow(title: "Enabled", subtitle: "Only one timer can be enabled at a time") {
                         Toggle("", isOn: profile.isEnabled)
                             .toggleStyle(.switch)
                             .labelsHidden()
                             .frame(width: controlWidth, alignment: .trailing)
                     }
                     Divider().padding(.leading, 12)
-                    SettingsRow(title: "Summary", subtitle: "Generated from your settings") {
+                    SettingsRow(title: "Summary", subtitle: "Generated from this timer's settings") {
                         Text(profile.wrappedValue.generatedName())
                             .font(.callout)
                             .multilineTextAlignment(.trailing)
@@ -521,12 +612,11 @@ struct SettingsView: View {
             }
             .padding(20)
         }
-        .navigationTitle("Settings")
+        .navigationTitle("\(profile.wrappedValue.cycleLabel) Timer")
     }
 
-    private func binding(for id: UUID?) -> Binding<TimerProfile>? {
-        guard let id,
-              let profile = timerStore.profiles.first(where: { $0.id == id }) else { return nil }
+    private func binding(for id: UUID) -> Binding<TimerProfile>? {
+        guard let profile = timerStore.profiles.first(where: { $0.id == id }) else { return nil }
         return Binding(
             get: { timerStore.profiles.first(where: { $0.id == id }) ?? profile },
             set: { timerStore.updateProfile($0) }
@@ -587,17 +677,38 @@ struct SettingsView: View {
         String(Int(preset))
     }
 
-    private func ensureSelection() {
-        if let selection,
-           timerStore.profiles.contains(where: { $0.id == selection }) {
-            return
+    private func addAndSelectTimer() {
+        let previousSelection = selection
+        timerStore.addProfile()
+        if let added = timerStore.profiles.last {
+            selection = .timer(added.id)
+        } else {
+            selection = previousSelection
         }
-        selection = timerStore.profiles.first?.id
+    }
+
+    private func ensureSelection() {
+        switch selection {
+        case .general, .sound, .overlay:
+            return
+        case .timer(let id):
+            if timerStore.profiles.contains(where: { $0.id == id }) {
+                return
+            }
+        case nil:
+            break
+        }
+
+        if let preferredID = timerStore.activeProfile?.id ?? timerStore.profiles.first?.id {
+            selection = .timer(preferredID)
+        } else {
+            selection = .general
+        }
     }
 
     private func cloneTimer(profileID: UUID) {
         if let cloneID = timerStore.cloneProfile(profileID) {
-            selection = cloneID
+            selection = .timer(cloneID)
         }
     }
 
