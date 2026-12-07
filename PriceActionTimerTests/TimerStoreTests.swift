@@ -200,6 +200,28 @@ struct TimerStoreTests {
         #expect(manager?.remainingTime == 40)
     }
 
+    @Test func refreshHandlesOvernightSessionPauseAndReopen() throws {
+        let fixture = Fixture(at: "2026-09-07T20:59:50Z") // Mon 16:59:50 EDT
+        defer { fixture.close() }
+        var profile = fixture.store.profiles[0]
+        profile.cycleDuration = 300
+        profile.apply(preset: .usFutures23h)
+        fixture.store.updateProfile(profile)
+
+        let manager = try #require(fixture.store.manager(for: profile.id))
+        #expect(manager.phase == .warning)
+        #expect(manager.remainingTime == 10)
+
+        fixture.clock.date = date("2026-09-07T21:00:00Z") // Mon 17:00:00 EDT daily break
+        fixture.store.refresh()
+        #expect(manager.phase == .idle)
+
+        fixture.clock.date = date("2026-09-07T22:00:00Z") // Mon 18:00:00 EDT reopen
+        fixture.store.refresh()
+        #expect(manager.phase == .running)
+        #expect(manager.remainingTime == 300)
+    }
+
     @Test func stopPreventsRefreshFromRestartingTimers() {
         let fixture = Fixture()
         defer { fixture.close() }

@@ -11,9 +11,21 @@ struct TimerSchedule {
     }
 
     func activeWindow(at date: Date) -> DateInterval? {
-        guard let window = window(on: date),
-              date >= window.start, date < window.end else { return nil }
-        return window
+        let today = calendar.startOfDay(for: date)
+        if let todayWindow = window(startingOn: today),
+           date >= todayWindow.start, date < todayWindow.end {
+            return todayWindow
+        }
+
+        // Cross-midnight sessions opened on the previous calendar day stay active until their next-day close.
+        if profile.isOvernightWindow,
+           let yesterday = calendar.date(byAdding: .day, value: -1, to: today),
+           let previousWindow = window(startingOn: yesterday),
+           date >= previousWindow.start, date < previousWindow.end {
+            return previousWindow
+        }
+
+        return nil
     }
 
     func nextStart(after date: Date) -> Date? {
@@ -23,7 +35,7 @@ struct TimerSchedule {
         // Include the same weekday next week when today's window has closed.
         for offset in 0...7 {
             guard let day = calendar.date(byAdding: .day, value: offset, to: today),
-                  let window = window(on: day), window.start > date else { continue }
+                  let window = window(startingOn: day), window.start > date else { continue }
             return window.start
         }
         return nil
@@ -35,23 +47,30 @@ struct TimerSchedule {
         return min(window.start.addingTimeInterval(cycle * profile.cycleDuration), window.end)
     }
 
-    private func window(on date: Date) -> DateInterval? {
+    private func window(startingOn day: Date) -> DateInterval? {
         guard profile.isEnabled,
-              profile.enabledWeekdays.contains(calendar.component(.weekday, from: date)),
-              let startHour = profile.watchStart.hour, let startMinute = profile.watchStart.minute,
-              let endHour = profile.watchEnd.hour, let endMinute = profile.watchEnd.minute,
-              (0...23).contains(startHour), (0...59).contains(startMinute),
-              (0...23).contains(endHour), (0...59).contains(endMinute),
-              startHour * 60 + startMinute < endHour * 60 + endMinute else { return nil }
+              profile.enabledWeekdays.contains(calendar.component(.weekday, from: day)),
+              let startMinutes = TimerProfile.minutesSinceMidnight(profile.watchStart),
+              let endMinutes = TimerProfile.minutesSinceMidnight(profile.watchEnd),
+              startMinutes != endMinutes else { return nil }
 
-        // Profiles describe a same-day window in their own timezone.
-        var components = calendar.dateComponents([.year, .month, .day], from: date)
-        components.hour = startHour
-        components.minute = startMinute
-        guard let start = calendar.date(from: components) else { return nil }
-        components.hour = endHour
-        components.minute = endMinute
-        guard let end = calendar.date(from: components), end > start else { return nil }
+        var startComponents = calendar.dateComponents([.year, .month, .day], from: day)
+        startComponents.hour = startMinutes / 60
+        startComponents.minute = startMinutes % 60
+        guard let start = calendar.date(from: startComponents) else { return nil }
+
+        let endDay: Date
+        if startMinutes > endMinutes {
+            guard let nextDay = calendar.date(byAdding: .day, value: 1, to: day) else { return nil }
+            endDay = nextDay
+        } else {
+            endDay = day
+        }
+
+        var endComponents = calendar.dateComponents([.year, .month, .day], from: endDay)
+        endComponents.hour = endMinutes / 60
+        endComponents.minute = endMinutes % 60
+        guard let end = calendar.date(from: endComponents), end > start else { return nil }
         return DateInterval(start: start, end: end)
     }
 }

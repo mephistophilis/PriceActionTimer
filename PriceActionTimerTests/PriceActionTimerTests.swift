@@ -187,7 +187,7 @@ struct PriceActionTimerTests {
         profile.watchEnd = profile.watchStart
         #expect(TimerSchedule(profile: profile).nextStart(after: now) == nil)
         #expect(TimerSchedule(profile: profile).activeWindow(at: now) == nil)
-        profile.watchEnd = DateComponents(hour: 8, minute: 0)
+        profile.watchEnd = DateComponents(hour: 25, minute: 0)
         #expect(TimerSchedule(profile: profile).nextStart(after: now) == nil)
         profile = makeProfile()
         profile.enabledWeekdays = []
@@ -195,6 +195,173 @@ struct PriceActionTimerTests {
         profile = makeProfile()
         profile.isEnabled = false
         #expect(TimerSchedule(profile: profile).nextStart(after: now) == nil)
+    }
+
+    @Test func usFutures23HourScheduleRunsSundayOpenThroughFridayCloseWithDailyBreak() {
+        var profile = makeProfile(cycle: 300)
+        profile.apply(preset: .usFutures23h)
+        let schedule = TimerSchedule(profile: profile)
+        var warnings: [TimerWarning] = []
+        let manager = TimerManager(profile: profile, notify: { warnings.append($0) })
+
+        // Sunday 17:59:59 EDT (before open)
+        manager.update(at: date("2026-09-06T21:59:59Z"))
+        #expect(manager.phase == .idle)
+        #expect(schedule.nextStart(after: date("2026-09-06T21:59:59Z")) == date("2026-09-06T22:00:00Z"))
+
+        // Sunday 18:00:00 EDT open
+        manager.update(at: date("2026-09-06T22:00:00Z"))
+        #expect(manager.phase == .running)
+        #expect(manager.remainingTime == 300)
+
+        // Monday 00:00:00 EDT (midnight crossing inside Sunday's session)
+        manager.update(at: date("2026-09-07T04:00:00Z"))
+        #expect(manager.phase == .running)
+        #expect(manager.remainingTime == 300)
+
+        // Monday 16:59:55 EDT (5s before daily maintenance break)
+        manager.update(at: date("2026-09-07T20:59:55Z"))
+        #expect(manager.phase == .warning)
+        #expect(manager.remainingTime == 5)
+        #expect(warnings.last?.kind == .finalSeconds)
+
+        // Monday 17:00:00 EDT (daily 1-hour maintenance pause 17:00-18:00 EDT)
+        manager.update(at: date("2026-09-07T21:00:00Z"))
+        #expect(manager.phase == .idle)
+        #expect(schedule.nextStart(after: date("2026-09-07T21:00:00Z")) == date("2026-09-07T22:00:00Z"))
+
+        // Monday 18:00:00 EDT reopen
+        manager.update(at: date("2026-09-07T22:00:00Z"))
+        #expect(manager.phase == .running)
+        #expect(manager.remainingTime == 300)
+
+        // Friday 09:30:00 EDT & 16:59:55 EDT (continuation of Thursday's session)
+        manager.update(at: date("2026-09-11T13:30:00Z"))
+        #expect(manager.phase == .running)
+        manager.update(at: date("2026-09-11T20:59:55Z"))
+        #expect(manager.phase == .warning)
+        #expect(manager.remainingTime == 5)
+
+        // Friday 17:00:00 EDT (weekend close) -> next open is Sunday 18:00 EDT
+        manager.update(at: date("2026-09-11T21:00:00Z"))
+        #expect(manager.phase == .idle)
+        #expect(schedule.nextStart(after: date("2026-09-11T21:00:00Z")) == date("2026-09-13T22:00:00Z"))
+
+        // Saturday remains closed
+        manager.update(at: date("2026-09-12T16:00:00Z"))
+        #expect(manager.phase == .idle)
+        #expect(schedule.nextStart(after: date("2026-09-12T16:00:00Z")) == date("2026-09-13T22:00:00Z"))
+    }
+
+    @Test func usEquities23HourScheduleRunsSunday2100ThroughFriday2000ET() {
+        var profile = makeProfile(cycle: 300)
+        profile.apply(preset: .usEquities23h)
+        let schedule = TimerSchedule(profile: profile)
+        let manager = TimerManager(profile: profile, notify: { _ in })
+
+        // Sunday 20:59:59 EDT (before 21:00 open)
+        manager.update(at: date("2026-09-07T00:59:59Z"))
+        #expect(manager.phase == .idle)
+        #expect(schedule.nextStart(after: date("2026-09-07T00:59:59Z")) == date("2026-09-07T01:00:00Z"))
+
+        // Sunday 21:00:00 EDT open
+        manager.update(at: date("2026-09-07T01:00:00Z"))
+        #expect(manager.phase == .running)
+        #expect(manager.remainingTime == 300)
+
+        // Monday 19:59:55 EDT (5s before 20:00 maintenance pause)
+        manager.update(at: date("2026-09-07T23:59:55Z"))
+        #expect(manager.phase == .warning)
+        #expect(manager.remainingTime == 5)
+
+        // Monday 20:00:00 EDT pause -> resumes Monday 21:00:00 EDT
+        manager.update(at: date("2026-09-08T00:00:00Z"))
+        #expect(manager.phase == .idle)
+        #expect(schedule.nextStart(after: date("2026-09-08T00:00:00Z")) == date("2026-09-08T01:00:00Z"))
+
+        // Friday 19:59:50 EDT (still in Thursday's session)
+        manager.update(at: date("2026-09-11T23:59:50Z"))
+        #expect(manager.phase == .warning)
+        #expect(manager.remainingTime == 10)
+
+        // Friday 20:00:00 EDT weekend close -> next open Sunday 21:00:00 EDT
+        manager.update(at: date("2026-09-12T00:00:00Z"))
+        #expect(manager.phase == .idle)
+        #expect(schedule.nextStart(after: date("2026-09-12T00:00:00Z")) == date("2026-09-14T01:00:00Z"))
+    }
+
+    @Test func us23HourSchedulePreservesEasternTimeAcrossDSTTransitions() {
+        var futures = makeProfile(cycle: 300)
+        futures.apply(preset: .usFutures23h)
+        let futuresSchedule = TimerSchedule(profile: futures)
+
+        // Spring forward: Fri 2026-03-06 17:00 EST (22:00Z) -> Sun 2026-03-08 18:00 EDT (22:00Z, 48h later)
+        #expect(futuresSchedule.nextStart(after: date("2026-03-06T22:00:00Z")) == date("2026-03-08T22:00:00Z"))
+        // Fall back: Fri 2026-10-30 17:00 EDT (21:00Z) -> Sun 2026-11-01 18:00 EST (23:00Z, 50h later)
+        #expect(futuresSchedule.nextStart(after: date("2026-10-30T21:00:00Z")) == date("2026-11-01T23:00:00Z"))
+
+        var equities = makeProfile(cycle: 300)
+        equities.apply(preset: .usEquities23h)
+        let equitiesSchedule = TimerSchedule(profile: equities)
+
+        // Spring forward: Fri 2026-03-06 20:00 EST (Mar 7 01:00Z) -> Sun 2026-03-08 21:00 EDT (Mar 9 01:00Z)
+        #expect(equitiesSchedule.nextStart(after: date("2026-03-07T01:00:00Z")) == date("2026-03-09T01:00:00Z"))
+        // Fall back: Fri 2026-10-30 20:00 EDT (Oct 31 00:00Z) -> Sun 2026-11-01 21:00 EST (Nov 2 02:00Z)
+        #expect(equitiesSchedule.nextStart(after: date("2026-10-31T00:00:00Z")) == date("2026-11-02T02:00:00Z"))
+
+        // Overnight session straddling a DST transition itself still closes at exact wall-clock 17:00 local time.
+        var straddle = futures
+        straddle.enabledWeekdays = [7] // Saturday
+        let straddleSchedule = TimerSchedule(profile: straddle)
+        let springWindow = straddleSchedule.activeWindow(at: date("2026-03-08T12:00:00Z"))
+        #expect(springWindow == DateInterval(start: date("2026-03-07T23:00:00Z"), end: date("2026-03-08T21:00:00Z")))
+        let fallWindow = straddleSchedule.activeWindow(at: date("2026-11-01T12:00:00Z"))
+        #expect(fallWindow == DateInterval(start: date("2026-10-31T22:00:00Z"), end: date("2026-11-01T22:00:00Z")))
+    }
+
+    @Test func overnightCyclesRemainAnchoredToSessionOpenAcrossMidnight() {
+        var profile = makeProfile(cycle: 420) // 7m does not divide 6h evenly
+        profile.watchStart = DateComponents(hour: 18, minute: 0)
+        profile.watchEnd = DateComponents(hour: 17, minute: 0)
+        profile.enabledWeekdays = [1] // Sunday
+
+        let manager = TimerManager(profile: profile, notify: { _ in })
+        // 18:00Z + 52 * 7m = 00:04:00Z
+        manager.update(at: date("2026-09-06T23:59:00Z"))
+        #expect(manager.remainingTime == 300)
+        manager.update(at: date("2026-09-07T00:00:00Z"))
+        #expect(manager.remainingTime == 240)
+        manager.update(at: date("2026-09-07T00:03:55Z"))
+        #expect(manager.phase == .warning)
+        #expect(manager.remainingTime == 5)
+    }
+
+    @Test func schedulePresetsApplyMatchAndFormatOvernightIndicator() {
+        var profile = makeProfile(cycle: 300)
+        #expect(profile.schedulePreset == nil)
+        #expect(!profile.isOvernightWindow)
+        #expect(!profile.timeRangeDescription().contains("+1d"))
+
+        profile.apply(preset: .usFutures23h)
+        #expect(profile.schedulePreset == .usFutures23h)
+        #expect(profile.isOvernightWindow)
+        #expect(profile.hasValidWindow)
+        #expect(profile.cycleDuration == 300)
+        #expect(profile.timeRangeDescription().contains("Open 18:00 · Close 17:00 +1d"))
+
+        profile.apply(preset: .usEquities23h)
+        #expect(profile.schedulePreset == .usEquities23h)
+        #expect(profile.isOvernightWindow)
+        #expect(profile.timeRangeDescription().contains("Open 21:00 · Close 20:00 +1d"))
+
+        profile.apply(preset: .usRegular)
+        #expect(profile.schedulePreset == .usRegular)
+        #expect(!profile.isOvernightWindow)
+        #expect(profile.timeRangeDescription().contains("Open 09:30 · Close 16:00"))
+        #expect(!profile.timeRangeDescription().contains("+1d"))
+
+        profile.watchEnd = DateComponents(hour: 16, minute: 30)
+        #expect(profile.schedulePreset == nil)
     }
 
     @Test func profileNormalizationKeepsRuntimeAndStoredValuesConsistent() {

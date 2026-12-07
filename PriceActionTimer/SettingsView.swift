@@ -244,6 +244,22 @@ struct SettingsView: View {
                 }
 
                 SettingsCard(title: "Schedule", systemImage: "calendar") {
+                    SettingsRow(
+                        title: "Market preset",
+                        subtitle: profile.wrappedValue.schedulePreset?.subtitle ?? "Custom timezone, days, and hours"
+                    ) {
+                        Picker("", selection: schedulePresetSelection(for: profile)) {
+                            ForEach(MarketSchedulePreset.allCases) { preset in
+                                Text(preset.title).tag(preset.rawValue)
+                            }
+                            Text("Custom").tag("custom")
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .frame(width: controlWidth, alignment: .trailing)
+                    }
+
+                    Divider().padding(.leading, 12)
                     SettingsRow(title: "Timezone") {
                         TimezonePicker(selectedTimezone: Binding(
                             get: { profile.wrappedValue.timezoneIdentifier },
@@ -253,7 +269,10 @@ struct SettingsView: View {
                     }
 
                     Divider().padding(.leading, 12)
-                    SettingsRow(title: "Active days") {
+                    SettingsRow(
+                        title: "Active days",
+                        subtitle: profile.wrappedValue.isOvernightWindow ? "Session open days (closes next day)" : nil
+                    ) {
                         VStack(alignment: .trailing, spacing: 8) {
                             WeekdayPicker(selectedWeekdays: Binding(
                                 get: { profile.wrappedValue.enabledWeekdays },
@@ -276,7 +295,10 @@ struct SettingsView: View {
                     }
 
                     Divider().padding(.leading, 12)
-                    SettingsRow(title: "Close time") {
+                    SettingsRow(
+                        title: "Close time",
+                        subtitle: closeTimeSubtitle(for: profile.wrappedValue)
+                    ) {
                         DatePicker(
                             "",
                             selection: dateBinding(for: profile.watchEnd),
@@ -300,6 +322,27 @@ struct SettingsView: View {
             get: { timerStore.profiles.first(where: { $0.id == id }) ?? profile },
             set: { timerStore.updateProfile($0) }
         )
+    }
+
+    private func schedulePresetSelection(for profile: Binding<TimerProfile>) -> Binding<String> {
+        Binding<String>(
+            get: {
+                profile.wrappedValue.schedulePreset?.rawValue ?? "custom"
+            },
+            set: { newValue in
+                guard let preset = MarketSchedulePreset(rawValue: newValue) else { return }
+                var updated = profile.wrappedValue
+                updated.apply(preset: preset)
+                profile.wrappedValue = updated
+            }
+        )
+    }
+
+    private func closeTimeSubtitle(for profile: TimerProfile) -> String? {
+        if !profile.hasValidWindow {
+            return "Must differ from open time"
+        }
+        return profile.isOvernightWindow ? "Next day (+1d)" : nil
     }
 
     private func cycleSelection(for profile: Binding<TimerProfile>, presets: [TimeInterval]) -> Binding<String> {
@@ -528,20 +571,28 @@ private struct TimezonePicker: View {
     @State private var showingPopover = false
     @State private var searchText = ""
 
-    // Common timezones for quick selection
-    private let baseCommonTimezones: [(String, String)] = [
-        ("Local", TimeZone.current.identifier),
-        ("New York (EST)", "America/New_York"),
-        ("Chicago (CST)", "America/Chicago"),
-        ("Los Angeles (PST)", "America/Los_Angeles"),
-        ("London (GMT)", "Europe/London"),
-        ("Frankfurt (CET)", "Europe/Berlin"),
-        ("Hong Kong (HKT)", "Asia/Hong_Kong"),
-        ("Tokyo (JST)", "Asia/Tokyo"),
-        ("Shanghai (CST)", "Asia/Shanghai"),
-        ("Singapore (SGT)", "Asia/Singapore"),
-        ("Sydney (AEDT)", "Australia/Sydney"),
-    ]
+    // Common timezones for quick selection (uses live abbreviation for DST-aware zones)
+    private var baseCommonTimezones: [(String, String)] {
+        let cities: [(String, String)] = [
+            ("New York", "America/New_York"),
+            ("Chicago", "America/Chicago"),
+            ("Los Angeles", "America/Los_Angeles"),
+            ("London", "Europe/London"),
+            ("Frankfurt", "Europe/Berlin"),
+            ("Hong Kong", "Asia/Hong_Kong"),
+            ("Tokyo", "Asia/Tokyo"),
+            ("Shanghai", "Asia/Shanghai"),
+            ("Singapore", "Asia/Singapore"),
+            ("Sydney", "Australia/Sydney"),
+        ]
+        var items: [(String, String)] = [("Local", TimeZone.current.identifier)]
+        for (city, identifier) in cities {
+            let abbr = TimeZone(identifier: identifier)?.abbreviation()
+            let label = abbr.map { "\(city) (\($0))" } ?? city
+            items.append((label, identifier))
+        }
+        return items
+    }
 
     // Deduplicated common timezones
     private var commonTimezones: [(String, String)] {
