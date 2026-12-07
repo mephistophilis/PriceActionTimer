@@ -11,15 +11,8 @@ import AppKit
 #endif
 
 private enum SettingsSelection: Hashable {
-    case timer(UUID)
     case general
-    case sound
-    case overlay
-
-    var timerID: UUID? {
-        if case .timer(let id) = self { return id }
-        return nil
-    }
+    case timer(UUID)
 }
 
 struct SettingsView: View {
@@ -34,14 +27,15 @@ struct SettingsView: View {
     @State private var connectedScreens: [OverlayScreenDescriptor] = CountdownOverlayController.connectedScreens()
     private let controlWidth: CGFloat = 220
 
-    private var selectedTimerID: UUID? {
-        selection?.timerID
-    }
-
     var body: some View {
         NavigationSplitView {
             List(selection: $selection) {
-                Section("Timers") {
+                Section {
+                    Label("General", systemImage: "gearshape")
+                        .tag(SettingsSelection.general)
+                }
+
+                Section {
                     if timerStore.profiles.isEmpty {
                         Button {
                             addAndSelectTimer()
@@ -84,51 +78,23 @@ struct SettingsView: View {
                             requestDeletion(profileIDs: Set(ids))
                         }
                     }
-                }
-
-                Section("App Settings") {
-                    Label("General", systemImage: "gearshape")
-                        .tag(SettingsSelection.general)
-                    Label("Sound", systemImage: "speaker.wave.2")
-                        .tag(SettingsSelection.sound)
-                    Label("Desktop Countdown", systemImage: "rectangle.on.rectangle")
-                        .tag(SettingsSelection.overlay)
+                } header: {
+                    HStack {
+                        Text("Timers")
+                        Spacer()
+                        Button {
+                            addAndSelectTimer()
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.plain)
+                        .help("New timer")
+                    }
                 }
             }
             .frame(minWidth: 230)
             .navigationTitle("Settings")
-            .toolbar {
-                ToolbarItem {
-                    Button {
-                        addAndSelectTimer()
-                    } label: {
-                        Label("New timer", systemImage: "plus")
-                    }
-                    .help("New timer")
-                }
-                ToolbarItemGroup(placement: .navigation) {
-                    Button {
-                        if let timerID = selectedTimerID {
-                            cloneTimer(profileID: timerID)
-                        }
-                    } label: {
-                        Label("Clone", systemImage: "doc.on.doc")
-                    }
-                    .labelStyle(.iconOnly)
-                    .disabled(selectedTimerID == nil)
-                    .help("Clone selected timer")
-                    Button(role: .destructive) {
-                        if let timerID = selectedTimerID {
-                            requestDeletion(profileIDs: [timerID])
-                        }
-                    } label: {
-                        Label("Delete", systemImage: "trash")
-                    }
-                    .labelStyle(.iconOnly)
-                    .disabled(selectedTimerID == nil)
-                    .help("Delete selected timer")
-                }
-            }
         } detail: {
             detailContent
         }
@@ -165,60 +131,35 @@ struct SettingsView: View {
     @ViewBuilder
     private var detailContent: some View {
         switch selection {
+        case .general:
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "globe")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("Shared across all timers.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 4)
+
+                    generalSettings
+                    soundSettingsCard
+                    desktopCountdownSettings
+                }
+                .padding(20)
+            }
+            .navigationTitle("General")
         case .timer(let id):
             if let binding = binding(for: id) {
                 timerDetailEditor(for: binding)
             } else {
                 emptyDetailView
             }
-        case .general:
-            appSettingsContainer(
-                title: "General",
-                scopeNote: "Applies to the PriceActionTimer app."
-            ) {
-                generalSettings
-            }
-        case .sound:
-            appSettingsContainer(
-                title: "Sound",
-                scopeNote: "Shared across all timers."
-            ) {
-                soundSettingsCard
-            }
-        case .overlay:
-            appSettingsContainer(
-                title: "Desktop Countdown",
-                scopeNote: "Applies to whichever timer is currently enabled."
-            ) {
-                desktopCountdownSettings
-            }
         case nil:
             emptyDetailView
         }
-    }
-
-    private func appSettingsContainer<Content: View>(
-        title: String,
-        scopeNote: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 6) {
-                    Image(systemName: "globe")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(scopeNote)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 4)
-
-                content()
-            }
-            .padding(20)
-        }
-        .navigationTitle(title)
     }
 
     private var emptyDetailView: some View {
@@ -609,6 +550,25 @@ struct SettingsView: View {
                             .frame(width: controlWidth, alignment: .trailing)
                     }
                 }
+
+                HStack {
+                    Button {
+                        cloneTimer(profileID: profile.wrappedValue.id)
+                    } label: {
+                        Label("Clone Timer", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+
+                    Spacer()
+
+                    Button(role: .destructive) {
+                        requestDeletion(profileIDs: [profile.wrappedValue.id])
+                    } label: {
+                        Label("Delete Timer", systemImage: "trash")
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.top, 4)
             }
             .padding(20)
         }
@@ -689,7 +649,7 @@ struct SettingsView: View {
 
     private func ensureSelection() {
         switch selection {
-        case .general, .sound, .overlay:
+        case .general:
             return
         case .timer(let id):
             if timerStore.profiles.contains(where: { $0.id == id }) {
