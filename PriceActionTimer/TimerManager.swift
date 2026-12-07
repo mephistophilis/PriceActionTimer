@@ -19,8 +19,12 @@ final class TimerManager: ObservableObject {
     @Published private(set) var profile: TimerProfile
     @Published private(set) var remainingTime: TimeInterval
     @Published private(set) var phase: Phase = .idle
-    /// Whole seconds shown in countdown UI (`ceil(remainingTime)` while active, `nil` while idle).
+    /// Whole seconds shown while active (`ceil(remainingTime)` when running/warning, `nil` when idle).
+    @Published private(set) var displayedActiveSeconds: Int? = nil
+    /// Whole seconds shown during warning (`ceil(remainingTime)` when warning, `nil` otherwise).
     @Published private(set) var displayedWarningSeconds: Int? = nil
+    /// Largest configured higher timeframe (e.g. 15 or 60 minutes) closing on the current bar, if any.
+    @Published private(set) var closingHigherTimeframeMinutes: Int? = nil
 
     var cycleDuration: TimeInterval { profile.cycleDuration }
     var warningLeadTime: TimeInterval { profile.warningLeadTime }
@@ -56,12 +60,22 @@ final class TimerManager: ObservableObject {
             remainingTime = nextRemaining
         }
 
+        let nextHTF = schedule.closingHigherTimeframeMinutes(for: deadline)
+        if closingHigherTimeframeMinutes != nextHTF {
+            closingHigherTimeframeMinutes = nextHTF
+        }
+
         let isFinalWarning = nextRemaining <= TimerWarning.finalSecondsThreshold
         let isWarning = nextRemaining <= max(warningLeadTime, TimerWarning.finalSecondsThreshold)
         // A warning withdrawn before its threshold can be requested at the new threshold.
         if !isWarning, warnedDeadline == deadline { warnedDeadline = nil }
         let nextPhase: Phase = isWarning ? .warning : .running
         if phase != nextPhase { phase = nextPhase }
+
+        let nextActiveSeconds: Int? = nextRemaining > 0 ? Int(ceil(nextRemaining)) : nil
+        if displayedActiveSeconds != nextActiveSeconds {
+            displayedActiveSeconds = nextActiveSeconds
+        }
 
         let nextWarningSeconds: Int? = (nextPhase == .warning && nextRemaining > 0) ? Int(ceil(nextRemaining)) : nil
         if displayedWarningSeconds != nextWarningSeconds {
@@ -80,16 +94,23 @@ final class TimerManager: ObservableObject {
             warningKind = nil
         }
         if let warningKind {
-            notify(TimerWarning(profileID: profile.id, kind: warningKind))
+            notify(TimerWarning(profileID: profile.id, kind: warningKind, higherTimeframeMinutes: nextHTF))
         }
     }
 
     func stop() {
         if phase != .idle { phase = .idle }
         if remainingTime != cycleDuration { remainingTime = cycleDuration }
+        if displayedActiveSeconds != nil { displayedActiveSeconds = nil }
         if displayedWarningSeconds != nil { displayedWarningSeconds = nil }
+        if closingHigherTimeframeMinutes != nil { closingHigherTimeframeMinutes = nil }
         warnedDeadline = nil
         finalWarnedDeadline = nil
+    }
+
+    var higherTimeframeBadge: String? {
+        guard let minutes = closingHigherTimeframeMinutes else { return nil }
+        return DurationFormatting.humanReadable(TimeInterval(minutes * 60), compactSpacing: true)
     }
 
     func formattedRemainingTime() -> String {

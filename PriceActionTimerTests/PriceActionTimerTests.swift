@@ -421,7 +421,7 @@ struct PriceActionTimerTests {
         #expect(abs(endDelay - 0.205) < 0.001)
     }
 
-    @Test func menuBarIconQuantizesAndCachesByBucketAndStage() {
+    @Test func menuBarIconQuantizesAndCachesByBucketStagePauseAndMute() {
         MenuBarCircleImage.clearCache()
         #expect(MenuBarCircleImage.bucket(for: -0.5) == 0)
         #expect(MenuBarCircleImage.bucket(for: 0.254) == 25)
@@ -432,9 +432,123 @@ struct PriceActionTimerTests {
         let second = MenuBarCircleImage.image(bucket: 25, stage: .running)
         let differentStage = MenuBarCircleImage.image(bucket: 25, stage: .warning)
         let differentBucket = MenuBarCircleImage.image(bucket: 26, stage: .running)
+        let muted = MenuBarCircleImage.image(bucket: 25, stage: .running, isPaused: false, isMuted: true)
+        let paused = MenuBarCircleImage.image(bucket: nil, stage: .idle, isPaused: true, isMuted: false)
         #expect(first === second)
         #expect(first !== differentStage)
         #expect(first !== differentBucket)
+        #expect(first !== muted)
+        #expect(first !== paused)
+    }
+
+    @Test func usMarketHolidaysCoverAll2026ClosuresAndNYSENewYearsRule() {
+        let holidays2026 = USMarketHolidays.holidays(forYear: 2026).map { ($0.month, $0.day, $0.name) }
+        #expect(holidays2026.count == 10)
+        #expect(holidays2026[0] == (1, 1, "New Year's Day"))
+        #expect(holidays2026[1] == (1, 19, "MLK Jr. Day"))
+        #expect(holidays2026[2] == (2, 16, "Presidents' Day"))
+        #expect(holidays2026[3] == (4, 3, "Good Friday"))
+        #expect(holidays2026[4] == (5, 25, "Memorial Day"))
+        #expect(holidays2026[5] == (6, 19, "Juneteenth"))
+        #expect(holidays2026[6] == (7, 3, "Independence Day")) // Jul 4 is Sat -> Fri Jul 3
+        #expect(holidays2026[7] == (9, 7, "Labor Day"))
+        #expect(holidays2026[8] == (11, 26, "Thanksgiving"))
+        #expect(holidays2026[9] == (12, 25, "Christmas Day"))
+
+        // NYSE Rule 7.2: Saturday Jan 1, 2028 is NOT observed on Friday Dec 31, 2027.
+        var nyCal = Calendar(identifier: .gregorian)
+        nyCal.timeZone = TimeZone(identifier: "America/New_York")!
+        let dec31_2027 = nyCal.date(from: DateComponents(year: 2027, month: 12, day: 31, hour: 12))!
+        #expect(!USMarketHolidays.isHoliday(dec31_2027, in: nyCal))
+    }
+
+    @Test func skipUSMarketHolidaysSkipsHolidayTradeDatesForBothRTHAnd23HourSessions() {
+        // 1. US Equities 23h across Labor Day 2026 (Mon Sep 7):
+        // Sun Sep 6 21:00 EDT -> Mon Sep 7 20:00 EDT has trade date Monday Sep 7 -> skipped!
+        var eq23 = makeProfile(cycle: 300)
+        eq23.apply(preset: .usEquities23h)
+        eq23.skipUSMarketHolidays = true
+        let eqSchedule = TimerSchedule(profile: eq23)
+
+        // Sun Sep 6 22:00 EDT (2026-09-07T02:00:00Z) should be closed; next open is Mon Sep 7 21:00 EDT (2026-09-08T01:00:00Z)
+        #expect(eqSchedule.activeWindow(at: date("2026-09-07T02:00:00Z")) == nil)
+        #expect(eqSchedule.nextStart(after: date("2026-09-07T02:00:00Z")) == date("2026-09-08T01:00:00Z"))
+
+        // Good Friday 2026 (Fri Apr 3): Thu Apr 2 21:00 EDT -> Fri Apr 3 20:00 EDT skipped -> next open Sun Apr 5 21:00 EDT (Apr 6 01:00Z)
+        #expect(eqSchedule.activeWindow(at: date("2026-04-03T14:00:00Z")) == nil)
+        #expect(eqSchedule.nextStart(after: date("2026-04-03T01:00:00Z")) == date("2026-04-06T01:00:00Z"))
+
+        // 2. US Regular (RTH) across Thanksgiving 2026 (Thu Nov 26, EST = UTC-5)
+        var rth = makeProfile(cycle: 300)
+        rth.apply(preset: .usRegular)
+        rth.skipUSMarketHolidays = true
+        let rthSchedule = TimerSchedule(profile: rth)
+
+        // Thu Nov 26 10:00 EST (15:00Z) is closed -> next open Fri Nov 27 09:30 EST (14:30Z)
+        #expect(rthSchedule.activeWindow(at: date("2026-11-26T15:00:00Z")) == nil)
+        #expect(rthSchedule.nextStart(after: date("2026-11-26T15:00:00Z")) == date("2026-11-27T14:30:00Z"))
+    }
+
+    @Test func higherTimeframeAlertsTagWarningsAndRouteDistinctInitialSound() {
+        var profile = makeProfile(cycle: 300) // 5m
+        profile.higherTimeframeAlertMinutes = [15, 60]
+
+        var warnings: [TimerWarning] = []
+        let manager = TimerManager(profile: profile, notify: { warnings.append($0) })
+
+        // Closing 09:35 (regular 5m bar)
+        manager.update(at: date("2026-09-02T09:34:50Z"))
+        #expect(manager.closingHigherTimeframeMinutes == nil)
+        #expect(manager.higherTimeframeBadge == nil)
+        #expect(warnings.last?.higherTimeframeMinutes == nil)
+
+        // Closing 09:45 (15m bar close)
+        manager.update(at: date("2026-09-02T09:44:50Z"))
+        #expect(manager.closingHigherTimeframeMinutes == 15)
+        #expect(manager.higherTimeframeBadge == "15m")
+        #expect(warnings.last?.higherTimeframeMinutes == 15)
+
+        // Closing 10:00 (60m bar close overrides 15m as the larger timeframe)
+        manager.update(at: date("2026-09-02T09:59:50Z"))
+        #expect(manager.closingHigherTimeframeMinutes == 60)
+        #expect(manager.higherTimeframeBadge == "1h")
+        #expect(warnings.last?.higherTimeframeMinutes == 60)
+
+        // Verify sound routing uses higherTimeframeSoundName on initial warning and finalSecondsSoundName at 5s
+        let suiteName = "HTFSoundTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        var played: [String] = []
+        let settings = TimerSoundSettings(userDefaults: defaults)
+        settings.initialSoundName = "Glass"
+        settings.finalSecondsSoundName = "Ping"
+        settings.higherTimeframeSoundName = "Hero"
+        let player = TimerSoundPlayer(settings: settings, playSystemSound: { played.append($0) })
+
+        player.play(TimerWarning(profileID: profile.id, kind: .initial, higherTimeframeMinutes: nil))
+        player.play(TimerWarning(profileID: profile.id, kind: .initial, higherTimeframeMinutes: 15))
+        player.play(TimerWarning(profileID: profile.id, kind: .finalSeconds, higherTimeframeMinutes: 60))
+        #expect(played == ["Glass", "Hero", "Ping"])
+    }
+
+    @Test func legacyProfileJSONDecodesWithoutNewOptionalFields() throws {
+        let legacyJSON = """
+        {
+          "id": "EFCC4EE8-56A6-4535-9484-AFD13ECD4112",
+          "cycleDuration": 300,
+          "warningLeadTime": 10,
+          "isEnabled": true,
+          "watchStart": { "hour": 18, "minute": 0 },
+          "watchEnd": { "hour": 17, "minute": 0 },
+          "enabledWeekdays": [1, 2, 3, 4, 5],
+          "timezoneIdentifier": "America/New_York"
+        }
+        """
+        let decoded = try JSONDecoder().decode(TimerProfile.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.cycleDuration == 300)
+        #expect(decoded.skipUSMarketHolidays == false)
+        #expect(decoded.higherTimeframeAlertMinutes.isEmpty)
+        #expect(decoded.isOvernightWindow)
     }
 
     private func makeProfile(cycle: TimeInterval = 60) -> TimerProfile {

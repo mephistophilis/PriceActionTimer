@@ -9,6 +9,43 @@ import Foundation
 import Combine
 import AppKit
 
+/// Prevents macOS App Nap from throttling bar-close timers while a market session is actively open,
+/// while still allowing idle system sleep and releasing the assertion during breaks/weekends/pauses.
+@MainActor
+protocol ProcessActivityControlling: AnyObject {
+    var isActive: Bool { get }
+    func setActive(_ active: Bool)
+}
+
+@MainActor
+final class SystemProcessActivityController: ProcessActivityControlling {
+    private var token: NSObjectProtocol?
+
+    var isActive: Bool {
+        token != nil
+    }
+
+    func setActive(_ active: Bool) {
+        if active {
+            guard token == nil else { return }
+            token = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep,
+                reason: "Keep PriceActionTimer bar-close alerts accurate during active market sessions"
+            )
+        } else {
+            guard let existing = token else { return }
+            ProcessInfo.processInfo.endActivity(existing)
+            token = nil
+        }
+    }
+
+    deinit {
+        if let existing = token {
+            ProcessInfo.processInfo.endActivity(existing)
+        }
+    }
+}
+
 @MainActor
 final class TimerStore: ObservableObject {
     @Published private(set) var profiles: [TimerProfile]
@@ -28,6 +65,7 @@ final class TimerStore: ObservableObject {
     private let storage: TimerProfileStorage
     private let now: () -> Date
     private let automaticallySchedules: Bool
+    private let activityController: any ProcessActivityControlling
     private var isStopped = false
 
     /// Canonical active profile (the single enabled profile, if any).
@@ -55,6 +93,10 @@ final class TimerStore: ObservableObject {
         return now() < pausedUntil
     }
 
+    var isKeepingAppAwake: Bool {
+        activityController.isActive
+    }
+
     var currentDate: Date {
         now()
     }
@@ -64,7 +106,8 @@ final class TimerStore: ObservableObject {
         storage: TimerProfileStorage? = nil,
         now: @escaping () -> Date = Date.init,
         soundPlayer: TimerSoundPlayer? = nil,
-        automaticallySchedules: Bool = true
+        automaticallySchedules: Bool = true,
+        activityController: (any ProcessActivityControlling)? = nil
     ) {
         let storage = storage ?? TimerProfileStorage()
         let storedProfiles = profiles == nil ? storage.loadProfiles() : nil
@@ -74,6 +117,7 @@ final class TimerStore: ObservableObject {
         self.now = now
         self.soundPlayer = soundPlayer ?? TimerSoundPlayer()
         self.automaticallySchedules = automaticallySchedules
+        self.activityController = activityController ?? SystemProcessActivityController()
         self.profiles = Self.withSingleEnabledProfile(loadedProfiles, preferredID: preferredEnabledID)
         self.selectedProfileID = preferredEnabledID
         self.pausedUntil = storage.pausedUntil
@@ -103,7 +147,9 @@ final class TimerStore: ObservableObject {
             watchStart: source.watchStart,
             watchEnd: source.watchEnd,
             enabledWeekdays: source.enabledWeekdays,
-            timezoneIdentifier: source.timezoneIdentifier
+            timezoneIdentifier: source.timezoneIdentifier,
+            skipUSMarketHolidays: source.skipUSMarketHolidays,
+            higherTimeframeAlertMinutes: source.higherTimeframeAlertMinutes
         )
         setProfiles(profiles + [clone], preferredEnabledID: clone.isEnabled ? clone.id : nil)
         selectedProfileID = clone.id
@@ -128,6 +174,15 @@ final class TimerStore: ObservableObject {
     func removeProfiles(at offsets: IndexSet) {
         let remaining = profiles.enumerated().filter { !offsets.contains($0.offset) }.map(\.element)
         setProfiles(remaining)
+    }
+
+    /// Pauses alerts for a fixed interval (e.g. 30 minutes or 1 hour).
+    func pause(for duration: TimeInterval) {
+        guard duration > 0 else { return }
+        let until = now().addingTimeInterval(duration)
+        pausedUntil = until
+        storage.pausedUntil = until
+        refresh()
     }
 
     /// Pauses the active timer through the end of the current session (or skips the next upcoming session if idle).
@@ -201,6 +256,7 @@ final class TimerStore: ObservableObject {
                 for manager in managers.values {
                     manager.stop()
                 }
+                activityController.setActive(false)
                 scheduleNextRefresh(after: date)
                 return
             }
@@ -209,16 +265,18 @@ final class TimerStore: ObservableObject {
         for manager in managers.values {
             manager.update(at: date)
         }
+        activityController.setActive(activeManager?.phase != .idle && activeManager != nil)
         scheduleNextRefresh(after: date)
     }
 
-    /// Shut down this store's scheduler.
+    /// Shut down this store's scheduler and release App Nap assertion.
     func stop() {
         isStopped = true
         schedulerTimer?.cancel()
         schedulerTimer = nil
         clockSubscriptions.removeAll()
         managers.values.forEach { $0.stop() }
+        activityController.setActive(false)
     }
 
     /// Computes the next wall-clock delay so timers align to whole-second boundaries, warning thresholds,

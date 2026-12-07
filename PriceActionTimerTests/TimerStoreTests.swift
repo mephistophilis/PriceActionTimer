@@ -17,6 +17,8 @@ struct TimerStoreTests {
         source.watchEnd = DateComponents(hour: 17, minute: 45)
         source.enabledWeekdays = [2, 4, 6]
         source.timezoneIdentifier = "America/New_York"
+        source.skipUSMarketHolidays = true
+        source.higherTimeframeAlertMinutes = [60]
         fixture.store.updateProfile(source)
         let originalManager = try #require(fixture.store.manager(for: source.id))
 
@@ -32,6 +34,8 @@ struct TimerStoreTests {
         #expect(clone.watchEnd == source.watchEnd)
         #expect(clone.enabledWeekdays == source.enabledWeekdays)
         #expect(clone.timezoneIdentifier == source.timezoneIdentifier)
+        #expect(clone.skipUSMarketHolidays == source.skipUSMarketHolidays)
+        #expect(clone.higherTimeframeAlertMinutes == source.higherTimeframeAlertMinutes)
         #expect(!storedSource.isEnabled)
         #expect(fixture.storage.loadProfiles() == [storedSource, clone])
         let clonedManager = try #require(fixture.store.manager(for: cloneID))
@@ -427,6 +431,47 @@ struct TimerStoreTests {
         #expect(fixture.store.activeManager?.phase == .running)
     }
 
+    @Test func timedPauseAndAntiAppNapActivityTrackActiveSessionLifecycle() {
+        let activity = MockProcessActivityController()
+        let fixture = Fixture(at: "2026-09-02T09:00:00Z", activityController: activity)
+        defer { fixture.close() }
+
+        // Closed before 09:30 -> App Nap allowed (activity inactive)
+        #expect(!activity.isActive)
+        #expect(!fixture.store.isKeepingAppAwake)
+
+        // Open at 09:30 -> App Nap prevented while market is active
+        fixture.clock.date = date("2026-09-02T09:30:00Z")
+        fixture.store.refresh()
+        #expect(activity.isActive)
+        #expect(fixture.store.isKeepingAppAwake)
+
+        // Timed 30m pause -> stops timer, persists pause, releases App Nap assertion
+        fixture.store.pause(for: 30 * 60)
+        #expect(fixture.store.isPaused)
+        #expect(fixture.store.pausedUntil == date("2026-09-02T10:00:00Z"))
+        #expect(fixture.storage.pausedUntil == date("2026-09-02T10:00:00Z"))
+        #expect(fixture.store.activeManager?.phase == .idle)
+        #expect(!activity.isActive)
+
+        // Mid-pause at 09:45 -> still paused and inactive
+        fixture.clock.date = date("2026-09-02T09:45:00Z")
+        fixture.store.refresh()
+        #expect(fixture.store.isPaused)
+        #expect(!activity.isActive)
+
+        // Pause expires at 10:00 -> resumes automatically and re-acquires activity assertion
+        fixture.clock.date = date("2026-09-02T10:00:00Z")
+        fixture.store.refresh()
+        #expect(!fixture.store.isPaused)
+        #expect(fixture.store.activeManager?.phase == .running)
+        #expect(activity.isActive)
+
+        // Stop releases assertion cleanly
+        fixture.store.stop()
+        #expect(!activity.isActive)
+    }
+
     @Test func nextRefreshDelayAlignsToSecondBoundaryAndNextOpen() throws {
         let fixture = Fixture(at: "2026-09-02T09:30:05Z")
         defer { fixture.close() }
@@ -482,7 +527,12 @@ private final class Fixture {
     let store: TimerStore
     let clock: TestClock
 
-    init(at value: String = "2026-09-02T09:32:20Z", automaticallySchedules: Bool = false, soundPlayer: TimerSoundPlayer? = nil) {
+    init(
+        at value: String = "2026-09-02T09:32:20Z",
+        automaticallySchedules: Bool = false,
+        soundPlayer: TimerSoundPlayer? = nil,
+        activityController: (any ProcessActivityControlling)? = nil
+    ) {
         defaults = UserDefaults(suiteName: suiteName)!
         storage = TimerProfileStorage(userDefaults: defaults, legacyFileURL: nil)
         let clock = TestClock(date: ISO8601DateFormatter().date(from: value)!)
@@ -492,7 +542,14 @@ private final class Fixture {
             settings: TimerSoundSettings(userDefaults: defaults),
             playSound: { _ in }
         )
-        store = TimerStore(profiles: [profile], storage: storage, now: { clock.date }, soundPlayer: resolvedSoundPlayer, automaticallySchedules: automaticallySchedules)
+        store = TimerStore(
+            profiles: [profile],
+            storage: storage,
+            now: { clock.date },
+            soundPlayer: resolvedSoundPlayer,
+            automaticallySchedules: automaticallySchedules,
+            activityController: activityController ?? MockProcessActivityController()
+        )
     }
 
     func close() {
@@ -505,4 +562,10 @@ private final class Fixture {
 private final class TestClock {
     var date: Date
     init(date: Date) { self.date = date }
+}
+
+@MainActor
+private final class MockProcessActivityController: ProcessActivityControlling {
+    private(set) var isActive = false
+    func setActive(_ active: Bool) { isActive = active }
 }

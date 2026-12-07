@@ -35,12 +35,9 @@ struct ContentView: View {
         if let profile = timerStore.activeProfile,
            let manager = timerStore.manager(for: profile.id) {
             ActiveTimerStatusCard(
+                timerStore: timerStore,
                 profile: profile,
-                manager: manager,
-                isPaused: timerStore.isPaused,
-                pausedUntil: timerStore.pausedUntil,
-                nextOpenDate: timerStore.nextOpenDate(),
-                currentDate: timerStore.currentDate
+                manager: manager
             )
         } else {
             VStack(alignment: .leading, spacing: 4) {
@@ -72,23 +69,37 @@ struct ContentView: View {
             .buttonStyle(.bordered)
             .tint(soundSettings.isMuted ? .orange : nil)
 
-            Button {
-                if timerStore.isPaused {
+            if timerStore.isPaused {
+                Button {
                     timerStore.resumeFromPause()
-                } else {
-                    timerStore.pauseSession()
+                } label: {
+                    Label("Resume", systemImage: "play.fill")
+                        .font(.caption.weight(.medium))
+                        .frame(maxWidth: .infinity)
                 }
-            } label: {
-                Label(
-                    timerStore.isPaused ? "Resume" : "Pause Session",
-                    systemImage: timerStore.isPaused ? "play.fill" : "pause.fill"
-                )
-                .font(.caption.weight(.medium))
-                .frame(maxWidth: .infinity)
+                .buttonStyle(.bordered)
+                .tint(.accentColor)
+            } else {
+                Menu {
+                    Button("Pause 30 minutes") {
+                        timerStore.pause(for: 30 * 60)
+                    }
+                    Button("Pause 1 hour") {
+                        timerStore.pause(for: 60 * 60)
+                    }
+                    Divider()
+                    Button("Pause current session") {
+                        timerStore.pauseSession()
+                    }
+                    .disabled(timerStore.activeProfile?.hasValidWindow != true)
+                } label: {
+                    Label("Pause", systemImage: "pause.fill")
+                        .font(.caption.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .menuStyle(.borderedButton)
+                .disabled(timerStore.activeProfile == nil)
             }
-            .buttonStyle(.bordered)
-            .tint(timerStore.isPaused ? .accentColor : nil)
-            .disabled(!timerStore.isPaused && timerStore.activeProfile?.hasValidWindow != true)
         }
     }
 
@@ -164,12 +175,13 @@ struct ContentView: View {
 }
 
 private struct ActiveTimerStatusCard: View {
+    @ObservedObject var timerStore: TimerStore
     let profile: TimerProfile
     @ObservedObject var manager: TimerManager
-    let isPaused: Bool
-    let pausedUntil: Date?
-    let nextOpenDate: Date?
-    let currentDate: Date
+
+    private var isPaused: Bool {
+        timerStore.isPaused
+    }
 
     private var elapsedProgress: Double {
         guard !isPaused, manager.phase != .idle, manager.cycleDuration > 0 else { return 0 }
@@ -186,9 +198,17 @@ private struct ActiveTimerStatusCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("\(profile.cycleLabel) cycle")
                     .font(.subheadline.weight(.semibold))
+                if let badge = manager.higherTimeframeBadge, !isPaused, manager.phase != .idle {
+                    Text(badge)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.accentColor, in: Capsule())
+                }
                 Spacer()
                 Text(statusBadge)
                     .font(.caption.weight(.medium))
@@ -204,23 +224,11 @@ private struct ActiveTimerStatusCard: View {
                 ProgressView(value: elapsedProgress, total: 1)
                     .progressViewStyle(.linear)
                     .tint(countdownColor == .primary ? .accentColor : countdownColor)
-            } else if isPaused, let pausedUntil {
-                Text("Paused until \(formattedTime(pausedUntil, in: profile.timezone))")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.orange)
-                if let nextOpenDate {
-                    Text(nextOpenDescription(nextOpenDate))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } else if let nextOpenDate {
-                Text(nextOpenDescription(nextOpenDate))
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
             } else {
-                Text("No upcoming open window")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                // Only ticks while the popover is visible and idle/paused, keeping background CPU at zero.
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    idleStatusBody(at: context.date)
+                }
             }
 
             Text(profile.timeRangeDescription())
@@ -233,6 +241,31 @@ private struct ActiveTimerStatusCard: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
+    @ViewBuilder
+    private func idleStatusBody(at referenceDate: Date) -> some View {
+        let nextOpenDate = timerStore.nextOpenDate(after: referenceDate)
+        if let pausedUntil = timerStore.pausedUntil, referenceDate < pausedUntil {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Paused until \(PopoverTimeFormatter.format(pausedUntil, in: profile.timezone))")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.orange)
+                if let nextOpenDate {
+                    Text(nextOpenDescription(nextOpenDate, from: referenceDate))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } else if let nextOpenDate {
+            Text(nextOpenDescription(nextOpenDate, from: referenceDate))
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.primary)
+        } else {
+            Text("No upcoming open window")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private var statusBadge: String {
         if isPaused { return "Paused" }
         switch manager.phase {
@@ -242,20 +275,27 @@ private struct ActiveTimerStatusCard: View {
         }
     }
 
-    private func nextOpenDescription(_ openDate: Date) -> String {
-        let wait = openDate.timeIntervalSince(currentDate)
-        let formatted = formattedTime(openDate, in: profile.timezone)
+    private func nextOpenDescription(_ openDate: Date, from referenceDate: Date) -> String {
+        let wait = openDate.timeIntervalSince(referenceDate)
+        let formatted = PopoverTimeFormatter.format(openDate, in: profile.timezone)
         if wait > 0 {
             return "Next open in \(DurationFormatting.relativeWait(wait)) · \(formatted)"
         }
         return "Opens \(formatted)"
     }
+}
 
-    private func formattedTime(_ date: Date, in timezone: TimeZone) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
+@MainActor
+private enum PopoverTimeFormatter {
+    private static let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "EEE HH:mm"
+        return f
+    }()
+
+    static func format(_ date: Date, in timezone: TimeZone) -> String {
         formatter.timeZone = timezone
-        formatter.dateFormat = "EEE HH:mm"
         let base = formatter.string(from: date)
         if let abbr = timezone.abbreviation(for: date) {
             return "\(base) \(abbr)"

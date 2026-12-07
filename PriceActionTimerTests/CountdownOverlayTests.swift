@@ -189,6 +189,40 @@ struct CountdownOverlayTests {
         #expect(fixture.overlay.entries.first?.seconds == 10)
     }
 
+    @Test func alwaysWhenRunningModeShowsRunningCountdownAndHTFBadge() async throws {
+        var profile = TimerProfile(cycleDuration: 300, warningLeadTime: 10, timezoneIdentifier: "UTC")
+        profile.higherTimeframeAlertMinutes = [15]
+        let fixture = OverlayFixture(at: "2026-09-02T09:42:00Z", profiles: [profile])
+        defer { fixture.close() }
+        try await settle()
+
+        // Default warningOnly hides during running phase
+        #expect(fixture.overlay.entries.isEmpty)
+
+        // Switching to alwaysWhenRunning immediately displays the running countdown + 15m HTF badge
+        fixture.settings.displayMode = .alwaysWhenRunning
+        try await settle()
+        #expect(fixture.overlay.entries.first?.seconds == 180)
+        #expect(fixture.overlay.entries.first?.countdown == "3:00")
+        #expect(fixture.overlay.entries.first?.isWarning == false)
+        #expect(fixture.overlay.entries.first?.higherTimeframeBadge == "15m")
+
+        // Entering warning updates isWarning to true
+        fixture.clock.date = date("2026-09-02T09:44:50Z")
+        fixture.store.refresh()
+        try await settle()
+        #expect(fixture.overlay.entries.first?.seconds == 10)
+        #expect(fixture.overlay.entries.first?.isWarning == true)
+        #expect(fixture.overlay.entries.first?.higherTimeframeBadge == "15m")
+
+        // Switching back to warningOnly outside warning hides again
+        fixture.clock.date = date("2026-09-02T09:46:00Z")
+        fixture.store.refresh()
+        fixture.settings.displayMode = .warningOnly
+        try await settle()
+        #expect(fixture.overlay.entries.isEmpty)
+    }
+
     @Test func desktopPanelIsTransparentClickThroughAndMovesLive() async throws {
         let fixture = OverlayFixture(presentsWindows: true)
         defer { fixture.close() }

@@ -43,7 +43,7 @@ struct PriceActionTimerApp: App {
         MenuBarExtra {
             ContentView(timerStore: timerStore, soundSettings: timerStore.soundPlayer.settings)
         } label: {
-            MenuBarCountdownIcon(timerStore: timerStore)
+            MenuBarCountdownIcon(timerStore: timerStore, soundSettings: timerStore.soundPlayer.settings)
         }
         .menuBarExtraStyle(.window)
 
@@ -69,18 +69,23 @@ struct PriceActionTimerApp: App {
 
 private struct MenuBarCountdownIcon: View {
     @ObservedObject var timerStore: TimerStore
+    @ObservedObject var soundSettings: TimerSoundSettings
 
     var body: some View {
         if let profile = timerStore.activeProfile,
            let manager = timerStore.manager(for: profile.id) {
-            MenuBarCountdownCircle(manager: manager, isPaused: timerStore.isPaused)
+            MenuBarCountdownCircle(
+                manager: manager,
+                isPaused: timerStore.isPaused,
+                isMuted: soundSettings.isMuted
+            )
         } else {
-            Image(nsImage: MenuBarCircleImage.image(bucket: nil, stage: .idle))
+            Image(nsImage: MenuBarCircleImage.image(bucket: nil, stage: .idle, isPaused: false, isMuted: soundSettings.isMuted))
                 .resizable()
                 .renderingMode(.original)
                 .frame(width: 19, height: 19)
                 .accessibilityLabel("PriceAction Timer")
-                .accessibilityValue("No enabled timer")
+                .accessibilityValue(soundSettings.isMuted ? "No enabled timer (Muted)" : "No enabled timer")
         }
     }
 }
@@ -88,6 +93,7 @@ private struct MenuBarCountdownIcon: View {
 private struct MenuBarCountdownCircle: View {
     @ObservedObject var manager: TimerManager
     let isPaused: Bool
+    let isMuted: Bool
 
     private var elapsedProgress: Double {
         guard !isPaused, manager.phase != .idle, manager.cycleDuration > 0 else { return 0 }
@@ -107,15 +113,25 @@ private struct MenuBarCountdownCircle: View {
         return MenuBarCircleImage.bucket(for: elapsedProgress)
     }
 
+    private var accessibilityStatus: String {
+        let base: String
+        if isPaused {
+            base = "Paused"
+        } else if manager.phase == .idle {
+            base = "Idle"
+        } else {
+            base = "\(stage.label), \(manager.compactLabel())"
+        }
+        return isMuted ? "\(base) (Muted)" : base
+    }
+
     var body: some View {
-        Image(nsImage: MenuBarCircleImage.image(bucket: bucket, stage: stage))
+        Image(nsImage: MenuBarCircleImage.image(bucket: bucket, stage: stage, isPaused: isPaused, isMuted: isMuted))
             .resizable()
             .renderingMode(.original)
             .frame(width: 19, height: 19)
             .accessibilityLabel("PriceAction Timer")
-            .accessibilityValue(
-                isPaused ? "Paused" : (manager.phase == .idle ? "Idle" : "\(stage.label), \(manager.compactLabel())")
-            )
+            .accessibilityValue(accessibilityStatus)
     }
 }
 
@@ -149,6 +165,8 @@ enum MenuBarCircleImage {
     private struct CacheKey: Hashable {
         let bucket: Int?
         let stage: MenuBarCountdownStage
+        let isPaused: Bool
+        let isMuted: Bool
     }
 
     private static var cache: [CacheKey: NSImage] = [:]
@@ -159,13 +177,18 @@ enum MenuBarCircleImage {
         return Int((clamped * 100).rounded(.down))
     }
 
-    static func image(bucket: Int?, stage: MenuBarCountdownStage) -> NSImage {
-        let key = CacheKey(bucket: bucket, stage: stage)
+    static func image(
+        bucket: Int?,
+        stage: MenuBarCountdownStage,
+        isPaused: Bool = false,
+        isMuted: Bool = false
+    ) -> NSImage {
+        let key = CacheKey(bucket: bucket, stage: stage, isPaused: isPaused, isMuted: isMuted)
         if let cached = cache[key] {
             return cached
         }
         let progress = bucket.map { Double($0) / 100.0 }
-        let rendered = make(progress: progress, color: stage.color)
+        let rendered = make(progress: progress, color: stage.color, isPaused: isPaused, isMuted: isMuted)
         cache[key] = rendered
         return rendered
     }
@@ -174,7 +197,12 @@ enum MenuBarCircleImage {
         cache.removeAll()
     }
 
-    static func make(progress: Double? = nil, color: NSColor = .secondaryLabelColor) -> NSImage {
+    static func make(
+        progress: Double? = nil,
+        color: NSColor = .secondaryLabelColor,
+        isPaused: Bool = false,
+        isMuted: Bool = false
+    ) -> NSImage {
         let size = NSSize(width: 19, height: 19)
         let image = NSImage(size: size, flipped: false) { _ in
             let circleRect = NSRect(x: 1, y: 1, width: 17, height: 17)
@@ -185,7 +213,13 @@ enum MenuBarCircleImage {
             color.setStroke()
             background.stroke()
 
-            if let progress, progress > 0 {
+            if isPaused {
+                let leftBar = NSBezierPath(roundedRect: NSRect(x: 6.6, y: 5.8, width: 2.0, height: 7.4), xRadius: 0.8, yRadius: 0.8)
+                let rightBar = NSBezierPath(roundedRect: NSRect(x: 10.4, y: 5.8, width: 2.0, height: 7.4), xRadius: 0.8, yRadius: 0.8)
+                NSColor.secondaryLabelColor.setFill()
+                leftBar.fill()
+                rightBar.fill()
+            } else if let progress, progress > 0 {
                 let sector = NSBezierPath()
                 sector.move(to: NSPoint(x: 9.5, y: 9.5))
                 sector.appendArc(
@@ -198,6 +232,22 @@ enum MenuBarCircleImage {
                 sector.close()
                 color.setFill()
                 sector.fill()
+            }
+
+            if isMuted && !isPaused {
+                // High-contrast diagonal slash (dark line with white halo) so mute state is unmistakable on any fill color.
+                let slash = NSBezierPath()
+                slash.move(to: NSPoint(x: 3.2, y: 15.8))
+                slash.line(to: NSPoint(x: 15.8, y: 3.2))
+                slash.lineCapStyle = .round
+
+                NSColor.white.withAlphaComponent(0.95).setStroke()
+                slash.lineWidth = 3.2
+                slash.stroke()
+
+                NSColor(white: 0.12, alpha: 0.95).setStroke()
+                slash.lineWidth = 1.6
+                slash.stroke()
             }
             return true
         }

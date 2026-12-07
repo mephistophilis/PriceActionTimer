@@ -33,8 +33,8 @@ nonisolated struct TimerSchedule: Sendable {
         if let active = activeWindow(at: date) { return active }
 
         let today = calendar.startOfDay(for: date)
-        // Include the same weekday next week when today's window has closed.
-        for offset in 0...7 {
+        // Scan up to 14 days so single-weekday schedules still find next open across holidays.
+        for offset in 0...14 {
             guard let day = calendar.date(byAdding: .day, value: offset, to: today),
                   let window = window(startingOn: day), window.start > date else { continue }
             return window
@@ -51,6 +51,18 @@ nonisolated struct TimerSchedule: Sendable {
         let elapsed = date.timeIntervalSince(window.start)
         let cycle = floor(elapsed / profile.cycleDuration) + 1
         return min(window.start.addingTimeInterval(cycle * profile.cycleDuration), window.end)
+    }
+
+    /// Returns the largest configured higher-timeframe (in minutes, e.g. 60 or 15) closed by `deadline`, if any.
+    func closingHigherTimeframeMinutes(for deadline: Date) -> Int? {
+        let eligible = profile.higherTimeframeAlertMinutes
+            .filter { TimeInterval($0 * 60) > profile.cycleDuration }
+            .sorted(by: >)
+        guard !eligible.isEmpty else { return nil }
+
+        let comps = calendar.dateComponents([.minute, .second], from: deadline)
+        guard let minute = comps.minute, (comps.second ?? 0) == 0 else { return nil }
+        return eligible.first { minute % $0 == 0 }
     }
 
     /// Computes the optimal delay until the next meaningful state change (integer-second boundary,
@@ -100,6 +112,11 @@ nonisolated struct TimerSchedule: Sendable {
             endDay = nextDay
         } else {
             endDay = day
+        }
+
+        // For overnight 23h sessions, the trading date is the closing calendar day (e.g. Sun 18:00 -> Mon 17:00 = Mon).
+        if profile.skipUSMarketHolidays, USMarketHolidays.isHoliday(endDay, in: calendar) {
+            return nil
         }
 
         var endComponents = calendar.dateComponents([.year, .month, .day], from: endDay)

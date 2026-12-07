@@ -12,10 +12,13 @@ nonisolated struct TimerWarning: Equatable, Sendable {
 
     let profileID: UUID
     let kind: Kind
+    /// Largest configured higher timeframe (e.g. 15 or 60 minutes) closing on this bar, if any.
+    let higherTimeframeMinutes: Int?
 
-    init(profileID: UUID, kind: Kind = .initial) {
+    init(profileID: UUID, kind: Kind = .initial, higherTimeframeMinutes: Int? = nil) {
         self.profileID = profileID
         self.kind = kind
+        self.higherTimeframeMinutes = higherTimeframeMinutes
     }
 }
 
@@ -23,6 +26,7 @@ nonisolated enum AlertSoundCatalog {
     static let silentOption = "None"
     static let defaultInitialSound = "Glass"
     static let defaultFinalSecondsSound = "Ping"
+    static let defaultHigherTimeframeSound = "Hero"
 
     static let availableSounds: [String] = [
         silentOption,
@@ -57,11 +61,16 @@ final class TimerSoundSettings: ObservableObject {
         didSet { userDefaults.set(finalSecondsSoundName, forKey: Self.finalSecondsSoundKey) }
     }
 
+    @Published var higherTimeframeSoundName: String {
+        didSet { userDefaults.set(higherTimeframeSoundName, forKey: Self.higherTimeframeSoundKey) }
+    }
+
     private let userDefaults: UserDefaults
 
     private static let isMutedKey = "com.m.PriceActionTimer.sound.isMuted"
     private static let initialSoundKey = "com.m.PriceActionTimer.sound.initialSound"
     private static let finalSecondsSoundKey = "com.m.PriceActionTimer.sound.finalSecondsSound"
+    private static let higherTimeframeSoundKey = "com.m.PriceActionTimer.sound.higherTimeframeSound"
 
     init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
@@ -74,11 +83,19 @@ final class TimerSoundSettings: ObservableObject {
         let storedFinal = userDefaults.string(forKey: Self.finalSecondsSoundKey)
         self.finalSecondsSoundName = storedFinal.flatMap { AlertSoundCatalog.availableSounds.contains($0) ? $0 : nil }
             ?? AlertSoundCatalog.defaultFinalSecondsSound
+
+        let storedHTF = userDefaults.string(forKey: Self.higherTimeframeSoundKey)
+        self.higherTimeframeSoundName = storedHTF.flatMap { AlertSoundCatalog.availableSounds.contains($0) ? $0 : nil }
+            ?? AlertSoundCatalog.defaultHigherTimeframeSound
     }
 
-    func soundName(for kind: TimerWarning.Kind) -> String {
-        switch kind {
+    func soundName(for warning: TimerWarning) -> String {
+        switch warning.kind {
         case .initial:
+            if warning.higherTimeframeMinutes != nil,
+               higherTimeframeSoundName != AlertSoundCatalog.silentOption {
+                return higherTimeframeSoundName
+            }
             return initialSoundName
         case .finalSeconds:
             return finalSecondsSoundName
@@ -116,7 +133,7 @@ final class TimerSoundPlayer {
     /// Plays the alert sound immediately (zero artificial delay) unless muted or set to None.
     func play(_ warning: TimerWarning) {
         guard !settings.isMuted else { return }
-        let name = settings.soundName(for: warning.kind)
+        let name = settings.soundName(for: warning)
         guard name != AlertSoundCatalog.silentOption else { return }
         playHandler(warning.kind, name)
     }

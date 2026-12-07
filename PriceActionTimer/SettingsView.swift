@@ -220,16 +220,49 @@ struct SettingsView: View {
                 }
                 .frame(width: controlWidth, alignment: .trailing)
             }
+            Divider().padding(.leading, 12)
+            SettingsRow(title: "Higher timeframe", subtitle: "Used for initial warning when a 15m/1h bar also closes") {
+                HStack(spacing: 6) {
+                    Picker("", selection: $soundSettings.higherTimeframeSoundName) {
+                        ForEach(AlertSoundCatalog.availableSounds, id: \.self) { sound in
+                            Text(sound).tag(sound)
+                        }
+                    }
+                    .labelsHidden()
+                    .disabled(soundSettings.isMuted)
+
+                    Button {
+                        previewSound(soundSettings.higherTimeframeSoundName)
+                    } label: {
+                        Image(systemName: "play.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(soundSettings.isMuted || soundSettings.higherTimeframeSoundName == AlertSoundCatalog.silentOption)
+                    .help("Preview sound")
+                }
+                .frame(width: controlWidth, alignment: .trailing)
+            }
         }
     }
 
     private var desktopCountdownSettings: some View {
         SettingsCard(title: "Desktop countdown", systemImage: "rectangle.on.rectangle") {
-            SettingsRow(title: "Show countdown", subtitle: "For the enabled timer, during its warning period") {
+            SettingsRow(title: "Show countdown", subtitle: "Floating click-through countdown on your desktop") {
                 Toggle("Show countdown", isOn: $overlaySettings.isEnabled)
                     .toggleStyle(.switch)
                     .labelsHidden()
                     .frame(width: controlWidth, alignment: .trailing)
+            }
+            Divider().padding(.leading, 12)
+            SettingsRow(title: "Visibility", subtitle: "Show only during warning or keep visible while open") {
+                Picker("Countdown visibility", selection: $overlaySettings.displayMode) {
+                    ForEach(CountdownOverlayDisplayMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: controlWidth, alignment: .trailing)
+                .disabled(!overlaySettings.isEnabled)
             }
             Divider().padding(.leading, 12)
             SettingsRow(title: "Display", subtitle: "Choose a specific monitor or follow the cursor") {
@@ -255,6 +288,30 @@ struct SettingsView: View {
                     }
                 }
                 .labelsHidden()
+                .frame(width: controlWidth, alignment: .trailing)
+                .disabled(!overlaySettings.isEnabled)
+            }
+            Divider().padding(.leading, 12)
+            SettingsRow(title: "Size") {
+                Picker("Countdown size", selection: $overlaySettings.size) {
+                    ForEach(CountdownOverlaySize.allCases) { size in
+                        Text(size.title).tag(size)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: controlWidth, alignment: .trailing)
+                .disabled(!overlaySettings.isEnabled)
+            }
+            Divider().padding(.leading, 12)
+            SettingsRow(title: "Opacity") {
+                HStack(spacing: 8) {
+                    Slider(value: $overlaySettings.opacity, in: CountdownOverlaySettings.opacityRange, step: 0.05)
+                    Text("\(Int((overlaySettings.opacity * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 36, alignment: .trailing)
+                }
                 .frame(width: controlWidth, alignment: .trailing)
                 .disabled(!overlaySettings.isEnabled)
             }
@@ -348,6 +405,40 @@ struct SettingsView: View {
                         }
                         .frame(width: controlWidth, alignment: .trailing)
                     }
+
+                    if !profile.wrappedValue.eligibleHigherTimeframeMinutes.isEmpty {
+                        Divider().padding(.leading, 12)
+                        SettingsRow(
+                            title: "Accent on higher TF",
+                            subtitle: "Distinct sound & badge when larger bars also close"
+                        ) {
+                            HStack(spacing: 6) {
+                                ForEach(profile.wrappedValue.eligibleHigherTimeframeMinutes, id: \.self) { minutes in
+                                    let isSelected = profile.wrappedValue.higherTimeframeAlertMinutes.contains(minutes)
+                                    Button {
+                                        var updated = profile.wrappedValue
+                                        if isSelected {
+                                            updated.higherTimeframeAlertMinutes.remove(minutes)
+                                        } else {
+                                            updated.higherTimeframeAlertMinutes.insert(minutes)
+                                        }
+                                        profile.wrappedValue = updated
+                                    } label: {
+                                        Text(DurationFormatting.humanReadable(TimeInterval(minutes * 60), compactSpacing: true))
+                                            .font(.caption)
+                                            .fontWeight(isSelected ? .semibold : .regular)
+                                            .padding(.horizontal, 10)
+                                            .frame(height: 28)
+                                            .background(isSelected ? Color.accentColor : Color.gray.opacity(0.2))
+                                            .foregroundColor(isSelected ? .white : .primary)
+                                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .frame(width: controlWidth, alignment: .trailing)
+                        }
+                    }
                 }
 
                 SettingsCard(title: "Schedule", systemImage: "calendar") {
@@ -415,6 +506,17 @@ struct SettingsView: View {
                         .datePickerStyle(.compact)
                         .frame(width: controlWidth, alignment: .trailing)
                     }
+
+                    Divider().padding(.leading, 12)
+                    SettingsRow(
+                        title: "Skip US market holidays",
+                        subtitle: usHolidaySubtitle
+                    ) {
+                        Toggle("Skip US market holidays", isOn: profile.skipUSMarketHolidays)
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .frame(width: controlWidth, alignment: .trailing)
+                    }
                 }
             }
             .padding(20)
@@ -443,6 +545,13 @@ struct SettingsView: View {
                 profile.wrappedValue = updated
             }
         )
+    }
+
+    private var usHolidaySubtitle: String {
+        guard let next = USMarketHolidays.nextHoliday() else {
+            return "Skips NYSE/Nasdaq full-day closures"
+        }
+        return "Skips NYSE/Nasdaq full-day closures · Next: \(next.name) (\(HolidayDateFormatter.format(next.date)))"
     }
 
     private func closeTimeSubtitle(for profile: TimerProfile) -> String? {
@@ -652,6 +761,21 @@ private struct WeekdayButton: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
+    }
+}
+
+@MainActor
+private enum HolidayDateFormatter {
+    private static let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "America/New_York") ?? .current
+        f.dateFormat = "MMM d"
+        return f
+    }()
+
+    static func format(_ date: Date) -> String {
+        formatter.string(from: date)
     }
 }
 

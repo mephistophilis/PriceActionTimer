@@ -142,6 +142,8 @@ nonisolated enum MarketSchedulePreset: String, CaseIterable, Identifiable, Senda
 }
 
 nonisolated struct TimerProfile: Identifiable, Equatable, Codable, Sendable {
+    static let supportedHigherTimeframeMinutes: [Int] = [15, 60]
+
     let id: UUID
     var cycleDuration: TimeInterval
     var warningLeadTime: TimeInterval
@@ -150,6 +152,22 @@ nonisolated struct TimerProfile: Identifiable, Equatable, Codable, Sendable {
     var watchEnd: DateComponents
     var enabledWeekdays: Set<Int> // 1 = Sunday, 2 = Monday, ..., 7 = Saturday
     var timezoneIdentifier: String // Timezone identifier, e.g., "America/New_York"
+    var skipUSMarketHolidays: Bool
+    /// Optional higher-timeframe boundaries (in minutes, e.g. 15 or 60) to accentuate on bar close.
+    var higherTimeframeAlertMinutes: Set<Int>
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case cycleDuration
+        case warningLeadTime
+        case isEnabled
+        case watchStart
+        case watchEnd
+        case enabledWeekdays
+        case timezoneIdentifier
+        case skipUSMarketHolidays
+        case higherTimeframeAlertMinutes
+    }
 
     var timezone: TimeZone {
         TimeZone(identifier: timezoneIdentifier) ?? .current
@@ -200,7 +218,9 @@ nonisolated struct TimerProfile: Identifiable, Equatable, Codable, Sendable {
         watchStart: DateComponents = DateComponents(hour: 9, minute: 30),
         watchEnd: DateComponents = DateComponents(hour: 16, minute: 0),
         enabledWeekdays: Set<Int> = [2, 3, 4, 5, 6], // Mon-Fri by default
-        timezoneIdentifier: String = TimeZone.current.identifier
+        timezoneIdentifier: String = TimeZone.current.identifier,
+        skipUSMarketHolidays: Bool = false,
+        higherTimeframeAlertMinutes: Set<Int> = []
     ) {
         self.id = id
         self.cycleDuration = cycleDuration
@@ -210,6 +230,22 @@ nonisolated struct TimerProfile: Identifiable, Equatable, Codable, Sendable {
         self.watchEnd = watchEnd
         self.enabledWeekdays = enabledWeekdays
         self.timezoneIdentifier = timezoneIdentifier
+        self.skipUSMarketHolidays = skipUSMarketHolidays
+        self.higherTimeframeAlertMinutes = higherTimeframeAlertMinutes
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        cycleDuration = try container.decode(TimeInterval.self, forKey: .cycleDuration)
+        warningLeadTime = try container.decode(TimeInterval.self, forKey: .warningLeadTime)
+        isEnabled = try container.decode(Bool.self, forKey: .isEnabled)
+        watchStart = try container.decode(DateComponents.self, forKey: .watchStart)
+        watchEnd = try container.decode(DateComponents.self, forKey: .watchEnd)
+        enabledWeekdays = try container.decode(Set<Int>.self, forKey: .enabledWeekdays)
+        timezoneIdentifier = try container.decode(String.self, forKey: .timezoneIdentifier)
+        skipUSMarketHolidays = try container.decodeIfPresent(Bool.self, forKey: .skipUSMarketHolidays) ?? false
+        higherTimeframeAlertMinutes = try container.decodeIfPresent(Set<Int>.self, forKey: .higherTimeframeAlertMinutes) ?? []
     }
 
     static let initial = TimerProfile(
@@ -226,7 +262,15 @@ nonisolated struct TimerProfile: Identifiable, Equatable, Codable, Sendable {
         var profile = self
         profile.cycleDuration = cycleDuration.isFinite ? min(max(60, cycleDuration), 86400) : 60
         profile.warningLeadTime = warningLeadTime.isFinite ? min(max(3, warningLeadTime), profile.cycleDuration) : 10
+        profile.higherTimeframeAlertMinutes = Set(
+            higherTimeframeAlertMinutes.filter { Self.supportedHigherTimeframeMinutes.contains($0) }
+        )
         return profile
+    }
+
+    /// Higher-timeframe alert options strictly larger than this profile's primary cycle.
+    var eligibleHigherTimeframeMinutes: [Int] {
+        Self.supportedHigherTimeframeMinutes.filter { TimeInterval($0 * 60) > cycleDuration }
     }
 
     var cycleLabel: String {

@@ -20,11 +20,14 @@ final class CountdownOverlayController: ObservableObject {
     private var panel: CountdownPanel?
     private var subscriptions: [AnyCancellable] = []
     private var timerSubscriptions: [UUID: AnyCancellable] = [:]
+    private var subscribedDisplayMode: CountdownOverlayDisplayMode?
     private var refreshQueued = false
     private var isStopped = false
     private var previewDeadline: Date?
     private var previewTimer: DispatchSourceTimer?
     private var renderedEntries: [CountdownOverlayEntry] = []
+    private var renderedSize: CountdownOverlaySize?
+    private var renderedOpacity: Double?
 
     init(
         timerStore: TimerStore,
@@ -91,16 +94,24 @@ final class CountdownOverlayController: ObservableObject {
         var updated: [CountdownOverlayEntry] = []
         if settings.isEnabled,
            let profile = timerStore.activeProfile,
-           let manager = timerStore.manager(for: profile.id),
-           let seconds = manager.displayedWarningSeconds,
-           seconds > 0 {
-            updated = [
-                CountdownOverlayEntry(
-                    id: profile.id.uuidString,
-                    title: manager.formattedCycleLength(),
-                    seconds: seconds
-                )
-            ]
+           let manager = timerStore.manager(for: profile.id) {
+            let seconds: Int? = switch settings.displayMode {
+            case .warningOnly:
+                manager.displayedWarningSeconds
+            case .alwaysWhenRunning:
+                manager.displayedActiveSeconds
+            }
+            if let seconds, seconds > 0 {
+                updated = [
+                    CountdownOverlayEntry(
+                        id: profile.id.uuidString,
+                        title: manager.formattedCycleLength(),
+                        seconds: seconds,
+                        isWarning: manager.phase == .warning,
+                        higherTimeframeBadge: manager.higherTimeframeBadge
+                    )
+                ]
+            }
         }
 
         if let deadline = previewDeadline {
@@ -111,7 +122,7 @@ final class CountdownOverlayController: ObservableObject {
                 previewTimer = nil
             } else if updated.isEmpty {
                 let cycle = timerStore.activeManager?.formattedCycleLength() ?? "1m"
-                updated = [CountdownOverlayEntry(id: "preview", title: cycle, seconds: remaining)]
+                updated = [CountdownOverlayEntry(id: "preview", title: cycle, seconds: remaining, isWarning: true)]
             }
         }
 
@@ -130,18 +141,24 @@ final class CountdownOverlayController: ObservableObject {
         }
 
         let panel = panel ?? makePanel()
-        if renderedEntries != entries || panel.contentView == nil {
-            let view = CountdownOverlayView(entries: entries)
+        if renderedEntries != entries
+            || renderedSize != settings.size
+            || renderedOpacity != settings.opacity
+            || panel.contentView == nil {
+            let view = CountdownOverlayView(entries: entries, size: settings.size, opacity: settings.opacity)
             if let hostingView = panel.contentView as? NSHostingView<CountdownOverlayView> {
                 hostingView.rootView = view
             } else {
                 panel.contentView = NSHostingView(rootView: view)
             }
             renderedEntries = entries
+            renderedSize = settings.size
+            renderedOpacity = settings.opacity
         }
+        let cardSize = CountdownOverlayView.cardSize(for: settings.size)
         let size = CGSize(
-            width: CountdownOverlayView.width + 2 * CountdownOverlayView.inset,
-            height: CGFloat(entries.count) * CountdownOverlayView.rowHeight
+            width: cardSize.width + 2 * CountdownOverlayView.inset,
+            height: CGFloat(entries.count) * cardSize.height
                 + CGFloat(max(0, entries.count - 1)) * CountdownOverlayView.spacing
                 + 2 * CountdownOverlayView.inset
         )
@@ -192,6 +209,10 @@ final class CountdownOverlayController: ObservableObject {
 
     private func syncTimerSubscriptions() {
         let activeID = timerStore.activeProfile?.id
+        if subscribedDisplayMode != settings.displayMode {
+            timerSubscriptions.removeAll()
+            subscribedDisplayMode = settings.displayMode
+        }
         for id in timerSubscriptions.keys where id != activeID {
             timerSubscriptions[id] = nil
         }
@@ -199,10 +220,17 @@ final class CountdownOverlayController: ObservableObject {
               timerSubscriptions[activeID] == nil,
               let manager = timerStore.manager(for: activeID) else { return }
 
-        // Only wake the overlay when entering/exiting warning or when the whole-second countdown changes.
-        timerSubscriptions[activeID] = Publishers.CombineLatest(
-            manager.$displayedWarningSeconds.removeDuplicates(),
-            manager.$profile.map(\.cycleDuration).removeDuplicates()
+        let secondsPublisher: AnyPublisher<Int?, Never> = switch settings.displayMode {
+        case .warningOnly:
+            manager.$displayedWarningSeconds.removeDuplicates().eraseToAnyPublisher()
+        case .alwaysWhenRunning:
+            manager.$displayedActiveSeconds.removeDuplicates().eraseToAnyPublisher()
+        }
+
+        timerSubscriptions[activeID] = Publishers.CombineLatest3(
+            secondsPublisher,
+            manager.$profile.map(\.cycleDuration).removeDuplicates(),
+            manager.$closingHigherTimeframeMinutes.removeDuplicates()
         )
         .dropFirst()
         .sink { [weak self] _ in self?.queueRefresh() }
