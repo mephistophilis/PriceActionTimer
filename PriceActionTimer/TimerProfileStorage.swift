@@ -12,6 +12,7 @@ final class TimerProfileStorage {
 
     private let profilesKey = "com.m.PriceActionTimer.profiles"
     private let selectedProfileKey = "com.m.PriceActionTimer.selectedProfile"
+    private let pausedUntilKey = "com.m.PriceActionTimer.pausedUntil"
     private let migrationKey = "com.m.PriceActionTimer.migratedFromFile"
 
     init(
@@ -60,6 +61,21 @@ final class TimerProfileStorage {
                 userDefaults.set(newValue.uuidString, forKey: selectedProfileKey)
             } else {
                 userDefaults.removeObject(forKey: selectedProfileKey)
+            }
+        }
+    }
+
+    var pausedUntil: Date? {
+        get {
+            guard userDefaults.object(forKey: pausedUntilKey) != nil else { return nil }
+            let timestamp = userDefaults.double(forKey: pausedUntilKey)
+            return timestamp > 0 ? Date(timeIntervalSince1970: timestamp) : nil
+        }
+        set {
+            if let newValue {
+                userDefaults.set(newValue.timeIntervalSince1970, forKey: pausedUntilKey)
+            } else {
+                userDefaults.removeObject(forKey: pausedUntilKey)
             }
         }
     }

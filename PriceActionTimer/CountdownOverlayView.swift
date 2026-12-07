@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct CountdownOverlayEntry: Identifiable, Equatable {
+nonisolated struct CountdownOverlayEntry: Identifiable, Equatable, Sendable {
     let id: String
     let title: String
     let seconds: Int
@@ -12,13 +12,11 @@ struct CountdownOverlayEntry: Identifiable, Equatable {
 
 struct CountdownOverlayView: View {
     let entries: [CountdownOverlayEntry]
-    var hiddenCount: Int = 0
 
     static let width: CGFloat = 140
     static let rowHeight: CGFloat = 92
     static let spacing: CGFloat = 6
     static let inset: CGFloat = 4
-    static let summaryHeight: CGFloat = 18
 
     var body: some View {
         VStack(spacing: Self.spacing) {
@@ -47,14 +45,6 @@ struct CountdownOverlayView: View {
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("\(entry.title) cycle, \(entry.seconds) seconds remaining")
-            }
-            if hiddenCount > 0 {
-                Text("+\(hiddenCount)")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white)
-                    .frame(width: Self.width, height: Self.summaryHeight)
-                    .background(.black.opacity(0.48), in: Capsule())
-                    .accessibilityLabel("\(hiddenCount) more timers ending soon")
             }
         }
         .padding(Self.inset)

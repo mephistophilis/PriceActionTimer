@@ -1,8 +1,9 @@
-import Foundation
 import AppKit
+import Combine
+import Foundation
 
-struct TimerWarning {
-    enum Kind: Equatable {
+nonisolated struct TimerWarning: Equatable, Sendable {
+    nonisolated enum Kind: Equatable, Sendable {
         case initial
         case finalSeconds
     }
@@ -10,66 +11,118 @@ struct TimerWarning {
     static let finalSecondsThreshold: TimeInterval = 5
 
     let profileID: UUID
-    let duration: String
-    let remaining: String
     let kind: Kind
 
-    init(profileID: UUID, duration: String, remaining: String, kind: Kind = .initial) {
+    init(profileID: UUID, kind: Kind = .initial) {
         self.profileID = profileID
-        self.duration = duration
-        self.remaining = remaining
         self.kind = kind
+    }
+}
+
+nonisolated enum AlertSoundCatalog {
+    static let silentOption = "None"
+    static let defaultInitialSound = "Glass"
+    static let defaultFinalSecondsSound = "Ping"
+
+    static let availableSounds: [String] = [
+        silentOption,
+        "Glass",
+        "Ping",
+        "Tink",
+        "Pop",
+        "Hero",
+        "Submarine",
+        "Blow",
+        "Bottle",
+        "Frog",
+        "Funk",
+        "Morse",
+        "Purr",
+        "Sosumi",
+        "Basso"
+    ]
+}
+
+@MainActor
+final class TimerSoundSettings: ObservableObject {
+    @Published var isMuted: Bool {
+        didSet { userDefaults.set(isMuted, forKey: Self.isMutedKey) }
+    }
+
+    @Published var initialSoundName: String {
+        didSet { userDefaults.set(initialSoundName, forKey: Self.initialSoundKey) }
+    }
+
+    @Published var finalSecondsSoundName: String {
+        didSet { userDefaults.set(finalSecondsSoundName, forKey: Self.finalSecondsSoundKey) }
+    }
+
+    private let userDefaults: UserDefaults
+
+    private static let isMutedKey = "com.m.PriceActionTimer.sound.isMuted"
+    private static let initialSoundKey = "com.m.PriceActionTimer.sound.initialSound"
+    private static let finalSecondsSoundKey = "com.m.PriceActionTimer.sound.finalSecondsSound"
+
+    init(userDefaults: UserDefaults = .standard) {
+        self.userDefaults = userDefaults
+        self.isMuted = userDefaults.bool(forKey: Self.isMutedKey)
+
+        let storedInitial = userDefaults.string(forKey: Self.initialSoundKey)
+        self.initialSoundName = storedInitial.flatMap { AlertSoundCatalog.availableSounds.contains($0) ? $0 : nil }
+            ?? AlertSoundCatalog.defaultInitialSound
+
+        let storedFinal = userDefaults.string(forKey: Self.finalSecondsSoundKey)
+        self.finalSecondsSoundName = storedFinal.flatMap { AlertSoundCatalog.availableSounds.contains($0) ? $0 : nil }
+            ?? AlertSoundCatalog.defaultFinalSecondsSound
+    }
+
+    func soundName(for kind: TimerWarning.Kind) -> String {
+        switch kind {
+        case .initial:
+            return initialSoundName
+        case .finalSeconds:
+            return finalSecondsSoundName
+        }
     }
 }
 
 @MainActor
 final class TimerSoundPlayer {
-    private var pending: [UUID: TimerWarning.Kind] = [:]
-    private var playTask: Task<Void, Never>?
-    private let playSound: (TimerWarning.Kind) -> Void
+    let settings: TimerSoundSettings
+    private let playHandler: (TimerWarning.Kind, String) -> Void
 
-    init(playSound: @escaping (TimerWarning.Kind) -> Void = { kind in
-        let name = kind == .finalSeconds ? "Ping" : "Glass"
-        if let sound = NSSound(named: NSSound.Name(name)) {
-            sound.play()
+    init(
+        settings: TimerSoundSettings? = nil,
+        playSound: ((TimerWarning.Kind) -> Void)? = nil,
+        playSystemSound: ((String) -> Void)? = nil
+    ) {
+        self.settings = settings ?? TimerSoundSettings()
+
+        if let playSound {
+            self.playHandler = { kind, _ in playSound(kind) }
+        } else if let playSystemSound {
+            self.playHandler = { _, name in playSystemSound(name) }
         } else {
-            NSSound.beep()
-        }
-    }) {
-        self.playSound = playSound
-    }
-
-    func enqueue(_ warning: TimerWarning) {
-        pending[warning.profileID] = warning.kind
-        guard playTask == nil else { return }
-        playTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(400))
-            guard !Task.isCancelled else { return }
-            self?.playPending()
+            self.playHandler = { _, name in
+                if let sound = NSSound(named: NSSound.Name(name)) {
+                    sound.play()
+                } else {
+                    NSSound.beep()
+                }
+            }
         }
     }
 
-    func cancel(for profileID: UUID) {
-        pending[profileID] = nil
-        if pending.isEmpty { cancelAll() }
+    /// Plays the alert sound immediately (zero artificial delay) unless muted or set to None.
+    func play(_ warning: TimerWarning) {
+        guard !settings.isMuted else { return }
+        let name = settings.soundName(for: warning.kind)
+        guard name != AlertSoundCatalog.silentOption else { return }
+        playHandler(warning.kind, name)
     }
 
-    func cancelAll() {
-        playTask?.cancel()
-        playTask = nil
-        pending.removeAll()
-    }
-
-    private func playPending() {
-        let hasWarnings = !pending.isEmpty
-        let kind: TimerWarning.Kind = pending.values.contains(.finalSeconds) ? .finalSeconds : .initial
-        pending.removeAll()
-        playTask = nil
-        guard hasWarnings else { return }
-        playSound(kind)
-    }
-
-    deinit {
-        playTask?.cancel()
+    func preview(soundName: String) {
+        guard soundName != AlertSoundCatalog.silentOption else { return }
+        playHandler(.initial, soundName)
     }
 }

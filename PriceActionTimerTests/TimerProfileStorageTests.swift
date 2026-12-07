@@ -40,6 +40,22 @@ struct TimerProfileStorageTests {
     }
 
     @Test
+    func roundTripsAndClearsPausedUntil() {
+        let (defaults, suiteName) = makeIsolatedUserDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let storage = TimerProfileStorage(userDefaults: defaults, legacyFileURL: nil)
+        let target = Date(timeIntervalSince1970: 1_788_814_800)
+
+        #expect(storage.pausedUntil == nil)
+        storage.pausedUntil = target
+        #expect(storage.pausedUntil == target)
+
+        storage.pausedUntil = nil
+        #expect(storage.pausedUntil == nil)
+    }
+
+    @Test
     func importsProfilesFromLegacyFile() throws {
         let (defaults, suiteName) = makeIsolatedUserDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }

@@ -10,7 +10,7 @@ import Combine
 
 @MainActor
 final class TimerManager: ObservableObject {
-    enum Phase {
+    nonisolated enum Phase: Equatable, Sendable {
         case idle
         case running
         case warning
@@ -19,6 +19,8 @@ final class TimerManager: ObservableObject {
     @Published private(set) var profile: TimerProfile
     @Published private(set) var remainingTime: TimeInterval
     @Published private(set) var phase: Phase = .idle
+    /// Whole seconds shown in countdown UI (`ceil(remainingTime)` while active, `nil` while idle).
+    @Published private(set) var displayedWarningSeconds: Int? = nil
 
     var cycleDuration: TimeInterval { profile.cycleDuration }
     var warningLeadTime: TimeInterval { profile.warningLeadTime }
@@ -49,13 +51,22 @@ final class TimerManager: ObservableObject {
         }
 
         let deadline = schedule.cycleDeadline(at: date, in: window)
-        remainingTime = deadline.timeIntervalSince(date)
-        let isFinalWarning = remainingTime <= TimerWarning.finalSecondsThreshold
-        let isWarning = remainingTime <= max(warningLeadTime, TimerWarning.finalSecondsThreshold)
+        let nextRemaining = deadline.timeIntervalSince(date)
+        if remainingTime != nextRemaining {
+            remainingTime = nextRemaining
+        }
+
+        let isFinalWarning = nextRemaining <= TimerWarning.finalSecondsThreshold
+        let isWarning = nextRemaining <= max(warningLeadTime, TimerWarning.finalSecondsThreshold)
         // A warning withdrawn before its threshold can be requested at the new threshold.
         if !isWarning, warnedDeadline == deadline { warnedDeadline = nil }
         let nextPhase: Phase = isWarning ? .warning : .running
         if phase != nextPhase { phase = nextPhase }
+
+        let nextWarningSeconds: Int? = (nextPhase == .warning && nextRemaining > 0) ? Int(ceil(nextRemaining)) : nil
+        if displayedWarningSeconds != nextWarningSeconds {
+            displayedWarningSeconds = nextWarningSeconds
+        }
 
         let warningKind: TimerWarning.Kind?
         if isFinalWarning, finalWarnedDeadline != deadline {
@@ -69,28 +80,28 @@ final class TimerManager: ObservableObject {
             warningKind = nil
         }
         if let warningKind {
-            notify(TimerWarning(profileID: profile.id, duration: formattedCycleLength(), remaining: formatted(seconds: ceil(remainingTime)), kind: warningKind))
+            notify(TimerWarning(profileID: profile.id, kind: warningKind))
         }
     }
 
     func stop() {
         if phase != .idle { phase = .idle }
         if remainingTime != cycleDuration { remainingTime = cycleDuration }
+        if displayedWarningSeconds != nil { displayedWarningSeconds = nil }
         warnedDeadline = nil
         finalWarnedDeadline = nil
     }
 
     func formattedRemainingTime() -> String {
-        formatted(seconds: remainingTime)
+        DurationFormatting.humanReadable(remainingTime)
     }
 
     func compactLabel() -> String {
-        let seconds = Int(max(remainingTime, 0))
-        return String(format: "%02d:%02d", seconds / 60, seconds % 60)
+        DurationFormatting.digitalCountdown(remainingTime)
     }
 
     func formattedCycleLength() -> String {
-        formatted(seconds: cycleDuration)
+        DurationFormatting.humanReadable(cycleDuration)
     }
 
     func formattedWarningLength() -> String {
@@ -104,20 +115,7 @@ final class TimerManager: ObservableObject {
         case .running:
             return "Running"
         case .warning:
-            return "⚠️ Ending soon"
+            return "Ending soon"
         }
-    }
-
-    func formatted(seconds: TimeInterval) -> String {
-        let rounded = Int(max(seconds, 0))
-        let minutes = rounded / 60
-        let secs = rounded % 60
-        if minutes == 0 {
-            return "\(secs)s"
-        }
-        if secs == 0 {
-            return "\(minutes)m"
-        }
-        return "\(minutes)m \(secs)s"
     }
 }

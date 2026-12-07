@@ -125,6 +125,70 @@ struct CountdownOverlayTests {
         #expect(top ? frame.maxY == visible.maxY - 24 : frame.minY == visible.minY + 24)
     }
 
+    @Test func resolveVisibleFrameSupportsMainCursorSpecificAndFallbackDisplay() {
+        let main = OverlayScreenDescriptor(
+            id: 1,
+            name: "Built-in",
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 945)
+        )
+        let external = OverlayScreenDescriptor(
+            id: 2,
+            name: "Trading Display",
+            frame: CGRect(x: 1512, y: 0, width: 2560, height: 1440),
+            visibleFrame: CGRect(x: 1512, y: 40, width: 2560, height: 1400)
+        )
+        let screens = [main, external]
+
+        #expect(
+            CountdownOverlayController.resolveVisibleFrame(target: .main, screens: screens, cursorLocation: CGPoint(x: 2000, y: 500))
+            == main.visibleFrame
+        )
+        #expect(
+            CountdownOverlayController.resolveVisibleFrame(target: .cursor, screens: screens, cursorLocation: CGPoint(x: 2000, y: 500))
+            == external.visibleFrame
+        )
+        #expect(
+            CountdownOverlayController.resolveVisibleFrame(target: .cursor, screens: screens, cursorLocation: CGPoint(x: -999, y: -999))
+            == main.visibleFrame
+        )
+        #expect(
+            CountdownOverlayController.resolveVisibleFrame(target: .screen(id: 2), screens: screens, cursorLocation: .zero)
+            == external.visibleFrame
+        )
+        // Unplugged monitor gracefully falls back to main display.
+        #expect(
+            CountdownOverlayController.resolveVisibleFrame(target: .screen(id: 99), screens: screens, cursorLocation: .zero)
+            == main.visibleFrame
+        )
+        #expect(
+            CountdownOverlayController.resolveVisibleFrame(target: .main, screens: [], cursorLocation: .zero)
+            == nil
+        )
+    }
+
+    @Test func overlayIgnoresNonWarningRunningTicks() async throws {
+        let fixture = OverlayFixture(at: "2026-09-02T09:30:10Z")
+        defer { fixture.close() }
+        try await settle()
+        #expect(fixture.overlay.entries.isEmpty)
+
+        // Advance several running ticks outside the 10s warning window: entries stay empty and displayedWarningSeconds stays nil.
+        for second in 11...20 {
+            fixture.clock.date = date(String(format: "2026-09-02T09:30:%02dZ", second))
+            fixture.store.refresh()
+            #expect(fixture.store.activeManager?.displayedWarningSeconds == nil)
+        }
+        try await settle()
+        #expect(fixture.overlay.entries.isEmpty)
+
+        // Entering the warning window triggers the overlay cleanly.
+        fixture.clock.date = date("2026-09-02T09:30:50Z")
+        fixture.store.refresh()
+        try await settle()
+        #expect(fixture.overlay.entries.first?.seconds == 10)
+    }
+
     @Test func desktopPanelIsTransparentClickThroughAndMovesLive() async throws {
         let fixture = OverlayFixture(presentsWindows: true)
         defer { fixture.close() }
@@ -177,7 +241,7 @@ private final class OverlayFixture {
             profiles: profiles ?? [TimerProfile(cycleDuration: 60, warningLeadTime: 10, timezoneIdentifier: "UTC")],
             storage: TimerProfileStorage(userDefaults: defaults, legacyFileURL: nil),
             now: { clock.date },
-            soundPlayer: TimerSoundPlayer(playSound: { _ in }),
+            soundPlayer: TimerSoundPlayer(settings: TimerSoundSettings(userDefaults: defaults), playSound: { _ in }),
             automaticallySchedules: false
         )
         overlay = CountdownOverlayController(timerStore: store, settings: settings, presentsWindows: presentsWindows, now: { clock.date })

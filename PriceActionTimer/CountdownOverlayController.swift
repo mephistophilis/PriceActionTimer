@@ -2,6 +2,13 @@ import AppKit
 import Combine
 import SwiftUI
 
+nonisolated struct OverlayScreenDescriptor: Equatable, Identifiable, Sendable {
+    let id: UInt32
+    let name: String
+    let frame: CGRect
+    let visibleFrame: CGRect
+}
+
 @MainActor
 final class CountdownOverlayController: ObservableObject {
     let settings: CountdownOverlaySettings
@@ -18,7 +25,6 @@ final class CountdownOverlayController: ObservableObject {
     private var previewDeadline: Date?
     private var previewTimer: DispatchSourceTimer?
     private var renderedEntries: [CountdownOverlayEntry] = []
-    private var renderedHiddenCount = 0
 
     init(
         timerStore: TimerStore,
@@ -36,6 +42,9 @@ final class CountdownOverlayController: ObservableObject {
             settings.objectWillChange.sink { [weak self] _ in self?.queueRefresh() },
             NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
                 .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.queueRefresh() },
+            NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
+                .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in self?.queueRefresh() }
         ]
         // StateObject can initialize during a SwiftUI graph update; create windows on the next turn.
@@ -47,7 +56,7 @@ final class CountdownOverlayController: ObservableObject {
         previewDeadline = now().addingTimeInterval(10)
         previewTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(250))
+        timer.schedule(wallDeadline: .now(), repeating: .milliseconds(250))
         timer.setEventHandler { [weak self] in self?.refresh() }
         previewTimer = timer
         timer.resume()
@@ -80,17 +89,18 @@ final class CountdownOverlayController: ObservableObject {
         guard !isStopped else { return }
         syncTimerSubscriptions()
         var updated: [CountdownOverlayEntry] = []
-        if settings.isEnabled {
-            updated = timerStore.profiles.compactMap { profile in
-                guard profile.isEnabled,
-                      let manager = timerStore.manager(for: profile.id),
-                      manager.phase == .warning, manager.remainingTime > 0 else { return nil }
-                return CountdownOverlayEntry(
+        if settings.isEnabled,
+           let profile = timerStore.activeProfile,
+           let manager = timerStore.manager(for: profile.id),
+           let seconds = manager.displayedWarningSeconds,
+           seconds > 0 {
+            updated = [
+                CountdownOverlayEntry(
                     id: profile.id.uuidString,
                     title: manager.formattedCycleLength(),
-                    seconds: Int(ceil(manager.remainingTime))
+                    seconds: seconds
                 )
-            }
+            ]
         }
 
         if let deadline = previewDeadline {
@@ -100,47 +110,72 @@ final class CountdownOverlayController: ObservableObject {
                 previewTimer?.cancel()
                 previewTimer = nil
             } else if updated.isEmpty {
-                let cycle = timerStore.manager(for: timerStore.selectedProfileID)?.formattedCycleLength() ?? "1m"
+                let cycle = timerStore.activeManager?.formattedCycleLength() ?? "1m"
                 updated = [CountdownOverlayEntry(id: "preview", title: cycle, seconds: remaining)]
             }
         }
 
         entries = updated
         guard presentsWindows else { return }
-        guard !entries.isEmpty, let screen = NSScreen.screens.first else {
+
+        let screens = Self.connectedScreens()
+        guard !entries.isEmpty,
+              let visibleFrame = Self.resolveVisibleFrame(
+                target: settings.displayTarget,
+                screens: screens,
+                cursorLocation: NSEvent.mouseLocation
+              ) else {
             panel?.orderOut(nil)
             return
         }
 
         let panel = panel ?? makePanel()
-        let availableHeight = screen.visibleFrame.height - 48
-        var maximumRows = max(1, Int((availableHeight - 2 * CountdownOverlayView.inset + CountdownOverlayView.spacing)
-            / (CountdownOverlayView.rowHeight + CountdownOverlayView.spacing)))
-        if entries.count > maximumRows {
-            maximumRows = max(1, Int((availableHeight - 2 * CountdownOverlayView.inset - CountdownOverlayView.summaryHeight)
-                / (CountdownOverlayView.rowHeight + CountdownOverlayView.spacing)))
-        }
-        let visibleEntries = Array(entries.prefix(maximumRows))
-        let hiddenCount = entries.count - visibleEntries.count
-        if renderedEntries != visibleEntries || renderedHiddenCount != hiddenCount || panel.contentView == nil {
-            let view = CountdownOverlayView(entries: visibleEntries, hiddenCount: hiddenCount)
+        if renderedEntries != entries || panel.contentView == nil {
+            let view = CountdownOverlayView(entries: entries)
             if let hostingView = panel.contentView as? NSHostingView<CountdownOverlayView> {
                 hostingView.rootView = view
             } else {
                 panel.contentView = NSHostingView(rootView: view)
             }
-            renderedEntries = visibleEntries
-            renderedHiddenCount = hiddenCount
+            renderedEntries = entries
         }
         let size = CGSize(
             width: CountdownOverlayView.width + 2 * CountdownOverlayView.inset,
-            height: CGFloat(visibleEntries.count) * CountdownOverlayView.rowHeight
-                + CGFloat(visibleEntries.count - 1) * CountdownOverlayView.spacing + 2 * CountdownOverlayView.inset
-                + (hiddenCount > 0 ? CountdownOverlayView.summaryHeight + CountdownOverlayView.spacing : 0)
+            height: CGFloat(entries.count) * CountdownOverlayView.rowHeight
+                + CGFloat(max(0, entries.count - 1)) * CountdownOverlayView.spacing
+                + 2 * CountdownOverlayView.inset
         )
-        let frame = Self.frame(for: size, in: screen.visibleFrame, corner: settings.corner)
+        let frame = Self.frame(for: size, in: visibleFrame, corner: settings.corner)
         if panel.frame != frame { panel.setFrame(frame, display: true) }
-        if !panel.isVisible { panel.orderFrontRegardless() }
+        panel.orderFrontRegardless()
+    }
+
+    static func connectedScreens() -> [OverlayScreenDescriptor] {
+        NSScreen.screens.enumerated().map { index, screen in
+            let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? UInt32(index)
+            return OverlayScreenDescriptor(
+                id: id,
+                name: screen.localizedName,
+                frame: screen.frame,
+                visibleFrame: screen.visibleFrame
+            )
+        }
+    }
+
+    static func resolveVisibleFrame(
+        target: CountdownDisplayTarget,
+        screens: [OverlayScreenDescriptor],
+        cursorLocation: CGPoint
+    ) -> CGRect? {
+        guard let fallback = screens.first else { return nil }
+        switch target {
+        case .main:
+            return fallback.visibleFrame
+        case .cursor:
+            return (screens.first { $0.frame.contains(cursorLocation) } ?? fallback).visibleFrame
+        case .screen(let id):
+            return (screens.first { $0.id == id } ?? fallback).visibleFrame
+        }
     }
 
     static func frame(for size: CGSize, in visibleFrame: CGRect, corner: CountdownCorner) -> CGRect {
@@ -156,14 +191,21 @@ final class CountdownOverlayController: ObservableObject {
     }
 
     private func syncTimerSubscriptions() {
-        let ids = Set(timerStore.profiles.map(\.id))
-        for id in timerSubscriptions.keys.filter({ !ids.contains($0) }) {
+        let activeID = timerStore.activeProfile?.id
+        for id in timerSubscriptions.keys where id != activeID {
             timerSubscriptions[id] = nil
         }
-        for profile in timerStore.profiles where timerSubscriptions[profile.id] == nil {
-            guard let manager = timerStore.manager(for: profile.id) else { continue }
-            timerSubscriptions[profile.id] = manager.objectWillChange.sink { [weak self] _ in self?.queueRefresh() }
-        }
+        guard let activeID,
+              timerSubscriptions[activeID] == nil,
+              let manager = timerStore.manager(for: activeID) else { return }
+
+        // Only wake the overlay when entering/exiting warning or when the whole-second countdown changes.
+        timerSubscriptions[activeID] = Publishers.CombineLatest(
+            manager.$displayedWarningSeconds.removeDuplicates(),
+            manager.$profile.map(\.cycleDuration).removeDuplicates()
+        )
+        .dropFirst()
+        .sink { [weak self] _ in self?.queueRefresh() }
     }
 
     private func makePanel() -> CountdownPanel {

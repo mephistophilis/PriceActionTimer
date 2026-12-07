@@ -12,11 +12,14 @@ import AppKit
 @MainActor
 final class TimerStore: ObservableObject {
     @Published private(set) var profiles: [TimerProfile]
+    @Published private(set) var pausedUntil: Date?
     @Published var selectedProfileID: UUID? {
         didSet {
             refreshSelectionAfterChange()
         }
     }
+
+    let soundPlayer: TimerSoundPlayer
 
     private var managers: [UUID: TimerManager] = [:]
     private var managerSubscriptions: [UUID: AnyCancellable] = [:]
@@ -24,17 +27,36 @@ final class TimerStore: ObservableObject {
     private var schedulerTimer: DispatchSourceTimer?
     private let storage: TimerProfileStorage
     private let now: () -> Date
-    private let soundPlayer: TimerSoundPlayer
     private let automaticallySchedules: Bool
     private var isStopped = false
 
+    /// Canonical active profile (the single enabled profile, if any).
+    var activeProfile: TimerProfile? {
+        profiles.first(where: \.isEnabled)
+    }
+
+    var activeManager: TimerManager? {
+        guard let activeProfile else { return nil }
+        return managers[activeProfile.id]
+    }
+
+    /// Compatibility alias pointing to the single enabled profile.
     var selectedProfile: TimerProfile? {
         guard let selectedProfileID else { return nil }
         return profiles.first(where: { $0.id == selectedProfileID && $0.isEnabled })
     }
 
     var hasEnabledProfile: Bool {
-        profiles.contains(where: { $0.isEnabled })
+        activeProfile != nil
+    }
+
+    var isPaused: Bool {
+        guard let pausedUntil else { return false }
+        return now() < pausedUntil
+    }
+
+    var currentDate: Date {
+        now()
     }
 
     init(
@@ -54,6 +76,7 @@ final class TimerStore: ObservableObject {
         self.automaticallySchedules = automaticallySchedules
         self.profiles = Self.withSingleEnabledProfile(loadedProfiles, preferredID: preferredEnabledID)
         self.selectedProfileID = preferredEnabledID
+        self.pausedUntil = storage.pausedUntil
 
         if let storedProfiles, self.profiles != storedProfiles {
             storage.saveProfiles(self.profiles)
@@ -107,6 +130,36 @@ final class TimerStore: ObservableObject {
         setProfiles(remaining)
     }
 
+    /// Pauses the active timer through the end of the current session (or skips the next upcoming session if idle).
+    func pauseSession() {
+        guard let profile = activeProfile else { return }
+        let date = now()
+        guard let targetWindow = TimerSchedule(profile: profile).nextWindow(after: date) else { return }
+        pausedUntil = targetWindow.end
+        storage.pausedUntil = targetWindow.end
+        refresh()
+    }
+
+    /// Resumes scheduling immediately if paused.
+    func resumeFromPause() {
+        guard pausedUntil != nil else { return }
+        pausedUntil = nil
+        storage.pausedUntil = nil
+        refresh()
+    }
+
+    /// Next scheduled open time for the active profile, accounting for any active session pause.
+    func nextOpenDate(after referenceDate: Date? = nil) -> Date? {
+        guard let profile = activeProfile else { return nil }
+        let date = referenceDate ?? now()
+        let effectiveStart = pausedUntil.map { max(date, $0) } ?? date
+        let schedule = TimerSchedule(profile: profile)
+        if let active = schedule.activeWindow(at: date), pausedUntil == nil || date >= pausedUntil! {
+            return active.start
+        }
+        return schedule.nextStart(after: effectiveStart)
+    }
+
     private func setProfiles(_ updated: [TimerProfile], preferredEnabledID: UUID? = nil) {
         let updated = Self.withSingleEnabledProfile(updated, preferredID: preferredEnabledID)
         guard profiles != updated else { return }
@@ -139,25 +192,57 @@ final class TimerStore: ObservableObject {
     func refresh() {
         guard !isStopped else { return }
         let date = now()
+
+        if let until = pausedUntil {
+            if date >= until {
+                pausedUntil = nil
+                storage.pausedUntil = nil
+            } else {
+                for manager in managers.values {
+                    manager.stop()
+                }
+                scheduleNextRefresh(after: date)
+                return
+            }
+        }
+
         for manager in managers.values {
             manager.update(at: date)
-            if manager.phase != .warning { soundPlayer.cancel(for: manager.profile.id) }
         }
         scheduleNextRefresh(after: date)
     }
 
-    /// Shut down this store's scheduler and pending sounds.
+    /// Shut down this store's scheduler.
     func stop() {
         isStopped = true
         schedulerTimer?.cancel()
         schedulerTimer = nil
         clockSubscriptions.removeAll()
-        soundPlayer.cancelAll()
         managers.values.forEach { $0.stop() }
     }
 
+    /// Computes the next wall-clock delay so timers align to whole-second boundaries, warning thresholds,
+    /// cycle deadlines, pause expiration, or the next market open.
+    func nextRefreshDelay(after date: Date) -> TimeInterval? {
+        if let until = pausedUntil, date < until {
+            return max(0.02, until.timeIntervalSince(date) + 0.005)
+        }
+
+        if let profile = activeProfile {
+            let schedule = TimerSchedule(profile: profile)
+            if let window = schedule.activeWindow(at: date) {
+                return schedule.nextTickDelay(at: date, in: window)
+            }
+            if let nextStart = schedule.nextStart(after: date) {
+                return max(0.02, nextStart.timeIntervalSince(date) + 0.005)
+            }
+        }
+
+        return nil
+    }
+
     private func refreshSelectionAfterChange() {
-        let selection = selectedProfile?.id ?? profiles.first(where: { $0.isEnabled })?.id
+        let selection = activeProfile?.id
         if selectedProfileID != selection {
             selectedProfileID = selection
             return
@@ -169,7 +254,6 @@ final class TimerStore: ObservableObject {
         let profileIDs = Set(profiles.map(\.id))
         let staleIDs = managers.keys.filter { !profileIDs.contains($0) }
         for id in staleIDs {
-            soundPlayer.cancel(for: id)
             managers[id]?.stop()
             managers[id] = nil
             managerSubscriptions[id] = nil
@@ -179,9 +263,9 @@ final class TimerStore: ObservableObject {
             if let manager = managers[profile.id] {
                 manager.apply(profile: profile)
             } else {
-                let manager = TimerManager(profile: profile, notify: soundPlayer.enqueue)
+                let manager = TimerManager(profile: profile, notify: soundPlayer.play)
                 managers[profile.id] = manager
-                // Parent views need phase changes; countdown updates stay in each dashboard.
+                // Parent views need phase changes; countdown updates stay in each observer.
                 managerSubscriptions[profile.id] = manager.$phase
                     .removeDuplicates()
                     .dropFirst()
@@ -193,19 +277,20 @@ final class TimerStore: ObservableObject {
     private func scheduleNextRefresh(after date: Date) {
         schedulerTimer?.cancel()
         schedulerTimer = nil
-        guard automaticallySchedules else { return }
+        guard automaticallySchedules,
+              let delay = nextRefreshDelay(after: date) else { return }
 
-        let delay: TimeInterval
-        if managers.values.contains(where: { $0.phase != .idle }) {
-            delay = 0.25
-        } else if let nextStart = profiles.compactMap({ TimerSchedule(profile: $0).nextStart(after: date) }).min() {
-            delay = max(0.01, nextStart.timeIntervalSince(date))
+        let leeway: DispatchTimeInterval
+        if activeManager?.phase == .warning {
+            leeway = .milliseconds(15)
+        } else if activeManager?.phase == .running {
+            leeway = .milliseconds(40)
         } else {
-            return
+            leeway = .milliseconds(250)
         }
 
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + delay)
+        timer.schedule(wallDeadline: .now() + delay, leeway: leeway)
         timer.setEventHandler { [weak self] in self?.refresh() }
         schedulerTimer = timer
         timer.resume()
@@ -215,17 +300,22 @@ final class TimerStore: ObservableObject {
         let wake = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
         let clock = NotificationCenter.default.publisher(for: .NSSystemClockDidChange)
         let timezone = NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)
-        clockSubscriptions = [wake, clock, timezone].map { publisher in
+        let dayChanged = NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
+        clockSubscriptions = [wake, clock, timezone, dayChanged].map { publisher in
             publisher.receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in self?.refresh() }
         }
     }
 
     static var preview: TimerStore {
-        TimerStore(
+        let defaults = UserDefaults(suiteName: "com.m.PriceActionTimer.preview")!
+        return TimerStore(
             profiles: [.initial],
-            storage: TimerProfileStorage(userDefaults: UserDefaults(suiteName: "com.m.PriceActionTimer.preview")!, legacyFileURL: nil),
-            soundPlayer: TimerSoundPlayer(playSound: { _ in }),
+            storage: TimerProfileStorage(userDefaults: defaults, legacyFileURL: nil),
+            soundPlayer: TimerSoundPlayer(
+                settings: TimerSoundSettings(userDefaults: defaults),
+                playSound: { _ in }
+            ),
             automaticallySchedules: false
         )
     }

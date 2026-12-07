@@ -15,36 +15,48 @@ struct PriceActionTimerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var timerStore: TimerStore
     @StateObject private var countdownOverlay: CountdownOverlayController
+    @StateObject private var launchAtLogin: LaunchAtLoginController
 
     init() {
-        let store = Self.isTesting ? TimerStore.preview : TimerStore()
         let defaults = Self.isTesting ? UserDefaults(suiteName: "com.m.PriceActionTimer.preview")! : .standard
+        let store: TimerStore
+        if Self.isTesting {
+            store = TimerStore.preview
+        } else {
+            let soundSettings = TimerSoundSettings(userDefaults: defaults)
+            store = TimerStore(
+                storage: TimerProfileStorage(userDefaults: defaults),
+                soundPlayer: TimerSoundPlayer(settings: soundSettings)
+            )
+        }
         _timerStore = StateObject(wrappedValue: store)
         _countdownOverlay = StateObject(wrappedValue: CountdownOverlayController(
             timerStore: store,
             settings: CountdownOverlaySettings(userDefaults: defaults),
             presentsWindows: !Self.isTesting
         ))
+        _launchAtLogin = StateObject(wrappedValue: LaunchAtLoginController())
     }
 
     var body: some Scene {
         let overlay = countdownOverlay
         MenuBarExtra {
-            ContentView(timerStore: timerStore, displayMode: .menu)
-                .padding()
-                .frame(width: 280)
+            ContentView(timerStore: timerStore, soundSettings: timerStore.soundPlayer.settings)
         } label: {
             MenuBarCountdownIcon(timerStore: timerStore)
         }
-
-        WindowGroup {
-            ContentView(timerStore: timerStore, displayMode: .main)
-        }
-        .windowResizability(.contentSize)
+        .menuBarExtraStyle(.window)
 
         #if os(macOS)
         Settings {
-            SettingsView(timerStore: timerStore, overlaySettings: overlay.settings, previewCountdown: overlay.preview)
+            SettingsView(
+                timerStore: timerStore,
+                overlaySettings: overlay.settings,
+                soundSettings: timerStore.soundPlayer.settings,
+                launchAtLogin: launchAtLogin,
+                previewCountdown: overlay.preview,
+                previewSound: timerStore.soundPlayer.preview
+            )
         }
         #endif
     }
@@ -59,11 +71,11 @@ private struct MenuBarCountdownIcon: View {
     @ObservedObject var timerStore: TimerStore
 
     var body: some View {
-        if let profile = timerStore.selectedProfile,
+        if let profile = timerStore.activeProfile,
            let manager = timerStore.manager(for: profile.id) {
-            MenuBarCountdownCircle(manager: manager)
+            MenuBarCountdownCircle(manager: manager, isPaused: timerStore.isPaused)
         } else {
-            Image(nsImage: MenuBarCircleImage.make())
+            Image(nsImage: MenuBarCircleImage.image(bucket: nil, stage: .idle))
                 .resizable()
                 .renderingMode(.original)
                 .frame(width: 19, height: 19)
@@ -75,34 +87,39 @@ private struct MenuBarCountdownIcon: View {
 
 private struct MenuBarCountdownCircle: View {
     @ObservedObject var manager: TimerManager
+    let isPaused: Bool
 
     private var elapsedProgress: Double {
-        guard manager.phase != .idle, manager.cycleDuration > 0 else { return 0 }
+        guard !isPaused, manager.phase != .idle, manager.cycleDuration > 0 else { return 0 }
         let remaining = min(max(manager.remainingTime / manager.cycleDuration, 0), 1)
         return 1 - remaining
     }
 
     private var stage: MenuBarCountdownStage {
-        guard manager.phase != .idle else { return .idle }
+        guard !isPaused, manager.phase != .idle else { return .idle }
         if manager.remainingTime <= TimerWarning.finalSecondsThreshold { return .finalSeconds }
         if manager.phase == .warning { return .warning }
         return .running
     }
 
+    private var bucket: Int? {
+        guard stage != .idle else { return nil }
+        return MenuBarCircleImage.bucket(for: elapsedProgress)
+    }
+
     var body: some View {
-        Image(nsImage: MenuBarCircleImage.make(
-            progress: manager.phase == .idle ? nil : elapsedProgress,
-            color: stage.color
-        ))
+        Image(nsImage: MenuBarCircleImage.image(bucket: bucket, stage: stage))
             .resizable()
             .renderingMode(.original)
             .frame(width: 19, height: 19)
             .accessibilityLabel("PriceAction Timer")
-            .accessibilityValue(manager.phase == .idle ? "Idle" : "\(stage.label), \(manager.compactLabel())")
+            .accessibilityValue(
+                isPaused ? "Paused" : (manager.phase == .idle ? "Idle" : "\(stage.label), \(manager.compactLabel())")
+            )
     }
 }
 
-private enum MenuBarCountdownStage {
+nonisolated enum MenuBarCountdownStage: Hashable, Sendable {
     case idle
     case running
     case warning
@@ -127,8 +144,36 @@ private enum MenuBarCountdownStage {
     }
 }
 
-private enum MenuBarCircleImage {
-    @MainActor
+@MainActor
+enum MenuBarCircleImage {
+    private struct CacheKey: Hashable {
+        let bucket: Int?
+        let stage: MenuBarCountdownStage
+    }
+
+    private static var cache: [CacheKey: NSImage] = [:]
+
+    /// Quantizes progress into 100 discrete 1% steps (ample for a 19×19px icon) to avoid redundant redraws.
+    static func bucket(for progress: Double) -> Int {
+        let clamped = min(max(progress, 0), 1)
+        return Int((clamped * 100).rounded(.down))
+    }
+
+    static func image(bucket: Int?, stage: MenuBarCountdownStage) -> NSImage {
+        let key = CacheKey(bucket: bucket, stage: stage)
+        if let cached = cache[key] {
+            return cached
+        }
+        let progress = bucket.map { Double($0) / 100.0 }
+        let rendered = make(progress: progress, color: stage.color)
+        cache[key] = rendered
+        return rendered
+    }
+
+    static func clearCache() {
+        cache.removeAll()
+    }
+
     static func make(progress: Double? = nil, color: NSColor = .secondaryLabelColor) -> NSImage {
         let size = NSSize(width: 19, height: 19)
         let image = NSImage(size: size, flipped: false) { _ in

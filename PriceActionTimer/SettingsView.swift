@@ -13,9 +13,13 @@ import AppKit
 struct SettingsView: View {
     @ObservedObject var timerStore: TimerStore
     @ObservedObject var overlaySettings: CountdownOverlaySettings
+    @ObservedObject var soundSettings: TimerSoundSettings
+    @ObservedObject var launchAtLogin: LaunchAtLoginController
     var previewCountdown: () -> Void = {}
+    var previewSound: (String) -> Void = { _ in }
     @State private var selection: UUID?
     @State private var pendingDeletion: [TimerProfile]?
+    @State private var connectedScreens: [OverlayScreenDescriptor] = CountdownOverlayController.connectedScreens()
     private let controlWidth: CGFloat = 220
 
     var body: some View {
@@ -96,6 +100,8 @@ struct SettingsView: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
+                        generalSettings
+                        soundSettingsCard
                         desktopCountdownSettings
                         VStack(spacing: 12) {
                             Text(timerStore.profiles.isEmpty ? "No timers" : "Select a timer on the left to edit")
@@ -131,35 +137,118 @@ struct SettingsView: View {
         } message: { profiles in
             Text(profiles.map { $0.generatedName() }.joined(separator: "\n") + "\n\nThis cannot be undone.")
         }
-        .onAppear(perform: ensureSelection)
         .onAppear {
+            ensureSelection()
+            launchAtLogin.refresh()
+            connectedScreens = CountdownOverlayController.connectedScreens()
             // Bring settings window to front
             NSApp.activate()
         }
-        .onChange(of: timerStore.profiles) { _, _ in ensureSelection() }
-        .frame(minWidth: 720, minHeight: 420)
-    }
-
-    private func format(seconds: TimeInterval) -> String {
-        let rounded = Int(max(seconds, 0))
-        let minutes = rounded / 60
-        let secs = rounded % 60
-        if minutes == 0 {
-            return "\(secs)s"
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            connectedScreens = CountdownOverlayController.connectedScreens()
         }
-        return "\(minutes)m \(secs)s"
+        .onChange(of: timerStore.profiles) { _, _ in ensureSelection() }
+        .frame(minWidth: 740, minHeight: 520)
     }
 
-    private var desktopCountdownSettings: some View {
-        SettingsCard(title: "Desktop countdown", systemImage: "rectangle.on.rectangle") {
-            SettingsRow(title: "Show countdown", subtitle: "For the enabled timer, during its warning period") {
-                Toggle("Show desktop countdown", isOn: $overlaySettings.isEnabled)
+    private var generalSettings: some View {
+        SettingsCard(title: "General", systemImage: "gearshape") {
+            SettingsRow(
+                title: "Launch at login",
+                subtitle: launchAtLogin.lastErrorMessage ?? "Start PriceActionTimer automatically when you log in"
+            ) {
+                Toggle("Launch at login", isOn: Binding(
+                    get: { launchAtLogin.isEnabled },
+                    set: { launchAtLogin.setEnabled($0) }
+                ))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .frame(width: controlWidth, alignment: .trailing)
+            }
+        }
+    }
+
+    private var soundSettingsCard: some View {
+        SettingsCard(title: "Sound", systemImage: "speaker.wave.2") {
+            SettingsRow(title: "Mute alerts", subtitle: "Silence warning sounds without pausing the countdown") {
+                Toggle("Mute alerts", isOn: $soundSettings.isMuted)
                     .toggleStyle(.switch)
                     .labelsHidden()
                     .frame(width: controlWidth, alignment: .trailing)
             }
             Divider().padding(.leading, 12)
-            SettingsRow(title: "Position", subtitle: "On the main display; clicks pass through") {
+            SettingsRow(title: "Initial warning", subtitle: "Played when entering the warning window") {
+                HStack(spacing: 6) {
+                    Picker("", selection: $soundSettings.initialSoundName) {
+                        ForEach(AlertSoundCatalog.availableSounds, id: \.self) { sound in
+                            Text(sound).tag(sound)
+                        }
+                    }
+                    .labelsHidden()
+                    .disabled(soundSettings.isMuted)
+
+                    Button {
+                        previewSound(soundSettings.initialSoundName)
+                    } label: {
+                        Image(systemName: "play.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(soundSettings.isMuted || soundSettings.initialSoundName == AlertSoundCatalog.silentOption)
+                    .help("Preview sound")
+                }
+                .frame(width: controlWidth, alignment: .trailing)
+            }
+            Divider().padding(.leading, 12)
+            SettingsRow(title: "Final 5 seconds", subtitle: "Played 5 seconds before the bar closes") {
+                HStack(spacing: 6) {
+                    Picker("", selection: $soundSettings.finalSecondsSoundName) {
+                        ForEach(AlertSoundCatalog.availableSounds, id: \.self) { sound in
+                            Text(sound).tag(sound)
+                        }
+                    }
+                    .labelsHidden()
+                    .disabled(soundSettings.isMuted)
+
+                    Button {
+                        previewSound(soundSettings.finalSecondsSoundName)
+                    } label: {
+                        Image(systemName: "play.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(soundSettings.isMuted || soundSettings.finalSecondsSoundName == AlertSoundCatalog.silentOption)
+                    .help("Preview sound")
+                }
+                .frame(width: controlWidth, alignment: .trailing)
+            }
+        }
+    }
+
+    private var desktopCountdownSettings: some View {
+        SettingsCard(title: "Desktop countdown", systemImage: "rectangle.on.rectangle") {
+            SettingsRow(title: "Show countdown", subtitle: "For the enabled timer, during its warning period") {
+                Toggle("Show countdown", isOn: $overlaySettings.isEnabled)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .frame(width: controlWidth, alignment: .trailing)
+            }
+            Divider().padding(.leading, 12)
+            SettingsRow(title: "Display", subtitle: "Choose a specific monitor or follow the cursor") {
+                Picker("Countdown display", selection: displayTargetSelection) {
+                    Text("Main display").tag(CountdownDisplayTarget.main.storageValue)
+                    Text("Screen with cursor").tag(CountdownDisplayTarget.cursor.storageValue)
+                    if !connectedScreens.isEmpty {
+                        Divider()
+                        ForEach(connectedScreens) { screen in
+                            Text(screen.name).tag(CountdownDisplayTarget.screen(id: screen.id).storageValue)
+                        }
+                    }
+                }
+                .labelsHidden()
+                .frame(width: controlWidth, alignment: .trailing)
+                .disabled(!overlaySettings.isEnabled)
+            }
+            Divider().padding(.leading, 12)
+            SettingsRow(title: "Position", subtitle: "Clicks pass through to apps behind it") {
                 Picker("Countdown position", selection: $overlaySettings.corner) {
                     ForEach(CountdownCorner.allCases) { corner in
                         Text(corner.title).tag(corner)
@@ -178,9 +267,27 @@ struct SettingsView: View {
         }
     }
 
+    private var displayTargetSelection: Binding<String> {
+        Binding(
+            get: {
+                let target = overlaySettings.displayTarget
+                if case .screen(let id) = target,
+                   !connectedScreens.contains(where: { $0.id == id }) {
+                    return CountdownDisplayTarget.main.storageValue
+                }
+                return target.storageValue
+            },
+            set: { newValue in
+                overlaySettings.displayTarget = CountdownDisplayTarget(storageValue: newValue)
+            }
+        )
+    }
+
     private func detailEditor(for profile: Binding<TimerProfile>) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                generalSettings
+                soundSettingsCard
                 desktopCountdownSettings
 
                 SettingsCard(title: "Status", systemImage: "sparkles") {
@@ -206,7 +313,7 @@ struct SettingsView: View {
                         VStack(alignment: .trailing, spacing: 8) {
                             Picker("", selection: cycleSelection(for: profile, presets: presets)) {
                                 ForEach(presets, id: \.self) { value in
-                                    Text(formatPreset(value)).tag(tag(for: value))
+                                    Text(DurationFormatting.humanReadable(value, compactSpacing: true)).tag(tag(for: value))
                                 }
                                 Text("Custom").tag("custom")
                             }
@@ -221,7 +328,7 @@ struct SettingsView: View {
                                         profile.wrappedValue.cycleDuration = newValue
                                     }
                                 ), in: 60...86400, step: 60) {
-                                    Text(format(seconds: profile.wrappedValue.cycleDuration))
+                                    Text(DurationFormatting.humanReadable(profile.wrappedValue.cycleDuration))
                                 }
                                 .frame(width: controlWidth, alignment: .trailing)
                             }
@@ -234,12 +341,12 @@ struct SettingsView: View {
                         Stepper(value: Binding(
                             get: { profile.wrappedValue.warningLeadTime },
                             set: { newValue in
-                            profile.wrappedValue.warningLeadTime = newValue
+                                profile.wrappedValue.warningLeadTime = newValue
+                            }
+                        ), in: 3...300, step: 1) {
+                            Text("\(Int(profile.wrappedValue.warningLeadTime))s")
                         }
-                    ), in: 3...300, step: 1) {
-                        Text("\(Int(profile.wrappedValue.warningLeadTime))s")
-                    }
-                    .frame(width: controlWidth, alignment: .trailing)
+                        .frame(width: controlWidth, alignment: .trailing)
                     }
                 }
 
@@ -371,14 +478,6 @@ struct SettingsView: View {
         String(Int(preset))
     }
 
-    private func formatPreset(_ preset: TimeInterval) -> String {
-        let intVal = Int(preset)
-        if intVal % 60 == 0 {
-            return "\(intVal / 60)m"
-        }
-        return "\(intVal)s"
-    }
-
     private func ensureSelection() {
         if let selection,
            timerStore.profiles.contains(where: { $0.id == selection }) {
@@ -423,9 +522,13 @@ struct SettingsView: View {
 }
 
 #Preview {
+    let defaults = UserDefaults(suiteName: "com.m.PriceActionTimer.preview")!
+    let store = TimerStore.preview
     SettingsView(
-        timerStore: .preview,
-        overlaySettings: CountdownOverlaySettings(userDefaults: UserDefaults(suiteName: "com.m.PriceActionTimer.preview")!)
+        timerStore: store,
+        overlaySettings: CountdownOverlaySettings(userDefaults: defaults),
+        soundSettings: store.soundPlayer.settings,
+        launchAtLogin: LaunchAtLoginController()
     )
 }
 
@@ -439,7 +542,7 @@ private struct SettingsListRow: View {
                 .fill(isEnabled ? Color.green : Color.gray)
                 .frame(width: 8, height: 8)
             VStack(alignment: .leading, spacing: 4) {
-                Text(cycleName())
+                Text("\(profile.cycleLabel) cycle")
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
                 Text(profile.timeRangeDescription())
@@ -448,20 +551,6 @@ private struct SettingsListRow: View {
                     .lineLimit(1)
             }
         }
-    }
-
-    private func cycleName() -> String {
-        let minutes = Int(profile.cycleDuration) / 60
-        let seconds = Int(profile.cycleDuration) % 60
-        let cycle: String
-        if minutes > 0 && seconds > 0 {
-            cycle = "\(minutes)m\(seconds)s"
-        } else if minutes > 0 {
-            cycle = "\(minutes)m"
-        } else {
-            cycle = "\(seconds)s"
-        }
-        return "\(cycle) cycle"
     }
 }
 
@@ -566,95 +655,87 @@ private struct WeekdayButton: View {
     }
 }
 
+private enum TimezoneCatalog {
+    struct Entry: Identifiable {
+        let identifier: String
+        let displayLabel: String
+        let searchKey: String
+        var id: String { identifier }
+    }
+
+    static let commonCities: [(String, String)] = [
+        ("New York", "America/New_York"),
+        ("Chicago", "America/Chicago"),
+        ("Los Angeles", "America/Los_Angeles"),
+        ("London", "Europe/London"),
+        ("Frankfurt", "Europe/Berlin"),
+        ("Hong Kong", "Asia/Hong_Kong"),
+        ("Tokyo", "Asia/Tokyo"),
+        ("Shanghai", "Asia/Shanghai"),
+        ("Singapore", "Asia/Singapore"),
+        ("Sydney", "Australia/Sydney"),
+    ]
+
+    /// Precomputed once to avoid constructing ~440 TimeZone instances on every search keystroke.
+    static let allEntries: [Entry] = TimeZone.knownTimeZoneIdentifiers.map { identifier in
+        let tz = TimeZone(identifier: identifier)
+        let abbr = tz?.abbreviation() ?? ""
+        let readable = identifier.replacingOccurrences(of: "_", with: " ")
+        let label = abbr.isEmpty ? readable : "\(readable) (\(abbr))"
+        return Entry(
+            identifier: identifier,
+            displayLabel: label,
+            searchKey: "\(readable.lowercased()) \(abbr.lowercased())"
+        )
+    }
+}
+
 private struct TimezonePicker: View {
     @Binding var selectedTimezone: String
     @State private var showingPopover = false
     @State private var searchText = ""
 
-    // Common timezones for quick selection (uses live abbreviation for DST-aware zones)
-    private var baseCommonTimezones: [(String, String)] {
-        let cities: [(String, String)] = [
-            ("New York", "America/New_York"),
-            ("Chicago", "America/Chicago"),
-            ("Los Angeles", "America/Los_Angeles"),
-            ("London", "Europe/London"),
-            ("Frankfurt", "Europe/Berlin"),
-            ("Hong Kong", "Asia/Hong_Kong"),
-            ("Tokyo", "Asia/Tokyo"),
-            ("Shanghai", "Asia/Shanghai"),
-            ("Singapore", "Asia/Singapore"),
-            ("Sydney", "Australia/Sydney"),
-        ]
-        var items: [(String, String)] = [("Local", TimeZone.current.identifier)]
-        for (city, identifier) in cities {
-            let abbr = TimeZone(identifier: identifier)?.abbreviation()
-            let label = abbr.map { "\(city) (\($0))" } ?? city
-            items.append((label, identifier))
-        }
-        return items
-    }
-
-    // Deduplicated common timezones
     private var commonTimezones: [(String, String)] {
         let currentTZ = TimeZone.current.identifier
-        var seen = Set<String>()
-        var result: [(String, String)] = []
+        var seen = Set<String>([currentTZ])
+        var result: [(String, String)] = [("Local", currentTZ)]
 
-        for (label, identifier) in baseCommonTimezones {
-            if seen.contains(identifier) {
-                continue
-            }
-
-            if label == "Local" {
-                result.append((label, identifier))
-                seen.insert(identifier)
-            } else {
-                // Skip if this timezone is same as Local
-                if identifier == currentTZ {
-                    continue
-                }
-                result.append((label, identifier))
-                seen.insert(identifier)
-            }
+        for (city, identifier) in TimezoneCatalog.commonCities {
+            guard !seen.contains(identifier) else { continue }
+            let abbr = TimeZone(identifier: identifier)?.abbreviation()
+            let label = abbr.map { "\(city) (\($0))" } ?? city
+            result.append((label, identifier))
+            seen.insert(identifier)
         }
 
         return result
     }
 
     private var displayName: String {
-        if let match = baseCommonTimezones.first(where: { $0.1 == selectedTimezone }) {
-            return match.0
+        if selectedTimezone == TimeZone.current.identifier {
+            return "Local"
+        }
+        if let match = TimezoneCatalog.commonCities.first(where: { $0.1 == selectedTimezone }) {
+            let abbr = TimeZone(identifier: match.1)?.abbreviation()
+            return abbr.map { "\(match.0) (\($0))" } ?? match.0
         }
         let tz = TimeZone(identifier: selectedTimezone)
         let abbr = tz?.abbreviation() ?? ""
         let name = selectedTimezone.replacingOccurrences(of: "_", with: " ")
-        return "\(name) (\(abbr))"
+        return abbr.isEmpty ? name : "\(name) (\(abbr))"
     }
 
-    private var filteredTimezones: [(String, String)] {
+    private var filteredTimezones: [TimezoneCatalog.Entry] {
         guard !searchText.isEmpty else { return [] }
         let query = searchText.lowercased()
-        let commonIdentifiers = Set(commonTimezones.map { $0.1 })
+        let commonIdentifiers = Set(commonTimezones.map(\.1))
 
-        return TimeZone.knownTimeZoneIdentifiers
-            .filter { identifier in
-                // Exclude common timezones
-                if commonIdentifiers.contains(identifier) {
-                    return false
-                }
-                // Match search text
-                let displayName = identifier.replacingOccurrences(of: "_", with: " ").lowercased()
-                let tz = TimeZone(identifier: identifier)
-                let abbr = (tz?.abbreviation() ?? "").lowercased()
-                return displayName.contains(query) || abbr.contains(query)
-            }
-            .prefix(20) // Limit results for performance
-            .map { identifier -> (String, String) in
-                let tz = TimeZone(identifier: identifier)
-                let abbreviation = tz?.abbreviation() ?? ""
-                let displayName = identifier.replacingOccurrences(of: "_", with: " ")
-                return ("\(displayName) (\(abbreviation))", identifier)
-            }
+        return Array(
+            TimezoneCatalog.allEntries
+                .lazy
+                .filter { !commonIdentifiers.contains($0.identifier) && $0.searchKey.contains(query) }
+                .prefix(20)
+        )
     }
 
     var body: some View {
@@ -679,7 +760,6 @@ private struct TimezonePicker: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        // Common timezones section
                         Text("Common")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -690,7 +770,6 @@ private struct TimezonePicker: View {
                             timezoneRow(label: tz.0, identifier: tz.1)
                         }
 
-                        // Search results section
                         if !searchText.isEmpty {
                             if filteredTimezones.isEmpty {
                                 Text("No results for \"\(searchText)\"")
@@ -707,8 +786,8 @@ private struct TimezonePicker: View {
                                     .foregroundStyle(.secondary)
                                     .padding(.horizontal, 12)
 
-                                ForEach(filteredTimezones, id: \.1) { tz in
-                                    timezoneRow(label: tz.0, identifier: tz.1)
+                                ForEach(filteredTimezones) { entry in
+                                    timezoneRow(label: entry.displayLabel, identifier: entry.identifier)
                                 }
                             }
                         } else {

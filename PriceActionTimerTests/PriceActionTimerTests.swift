@@ -11,9 +11,9 @@ struct PriceActionTimerTests {
 
         manager.update(at: date("2026-09-02T15:59:55Z"))
         #expect(manager.remainingTime == 5)
+        #expect(manager.displayedWarningSeconds == 5)
         #expect(manager.phase == .warning)
         #expect(warnings.count == 1)
-        #expect(warnings.first?.remaining == "5s")
         #expect(warnings.first?.kind == .finalSeconds)
 
         manager.update(at: date("2026-09-02T16:00:00Z"))
@@ -152,7 +152,7 @@ struct PriceActionTimerTests {
         #expect(warnings.isEmpty)
         manager.update(at: date("2026-09-02T09:34:51Z"))
         #expect(warnings.count == 1)
-        #expect(warnings.first?.remaining == "9s")
+        #expect(manager.displayedWarningSeconds == 9)
         #expect(warnings.first?.kind == .initial)
     }
 
@@ -374,6 +374,67 @@ struct PriceActionTimerTests {
         profile.warningLeadTime = .nan
         #expect(profile.normalized().cycleDuration == 60)
         #expect(profile.normalized().warningLeadTime == 10)
+    }
+
+    @Test func durationFormattingIsConsistentAcrossUnits() {
+        #expect(DurationFormatting.humanReadable(45) == "45s")
+        #expect(DurationFormatting.humanReadable(300) == "5m")
+        #expect(DurationFormatting.humanReadable(90) == "1m 30s")
+        #expect(DurationFormatting.humanReadable(90, compactSpacing: true) == "1m30s")
+        #expect(DurationFormatting.humanReadable(3600) == "1h")
+        #expect(DurationFormatting.humanReadable(5400) == "1h 30m")
+
+        #expect(DurationFormatting.digitalCountdown(5) == "00:05")
+        #expect(DurationFormatting.digitalCountdown(299.1) == "05:00")
+        #expect(DurationFormatting.digitalCountdown(3665) == "1:01:05")
+
+        #expect(DurationFormatting.relativeWait(45) == "45s")
+        #expect(DurationFormatting.relativeWait(2520) == "42m")
+        #expect(DurationFormatting.relativeWait(4500) == "1h 15m")
+        #expect(DurationFormatting.relativeWait(49 * 3600) == "2d 1h")
+    }
+
+    @Test func nextTickDelayAlignsToSecondAndWarningBoundaries() throws {
+        var profile = makeProfile(cycle: 300)
+        profile.warningLeadTime = 10
+        let schedule = TimerSchedule(profile: profile)
+        let window = try #require(schedule.activeWindow(at: date("2026-09-02T09:30:00Z")))
+
+        // Mid-second: aligns to next whole second (0.4s away + 5ms margin)
+        let midSecond = date("2026-09-02T09:30:00Z").addingTimeInterval(0.6)
+        let midDelay = schedule.nextTickDelay(at: midSecond, in: window)
+        #expect(abs(midDelay - 0.405) < 0.001)
+
+        // Exact whole second: next tick is 1.0s + 5ms away (not 250ms)
+        let exactSecond = date("2026-09-02T09:30:05Z")
+        let exactDelay = schedule.nextTickDelay(at: exactSecond, in: window)
+        #expect(abs(exactDelay - 1.005) < 0.001)
+
+        // Fractional distance to warning threshold (10.3s remaining -> wakes at 10.0s in 0.305s)
+        let nearWarning = date("2026-09-02T09:34:49Z").addingTimeInterval(0.7)
+        let warningDelay = schedule.nextTickDelay(at: nearWarning, in: window)
+        #expect(abs(warningDelay - 0.305) < 0.001)
+
+        // Fractional distance to deadline (0.2s remaining -> wakes at 0.205s)
+        let nearEnd = date("2026-09-02T09:34:59Z").addingTimeInterval(0.8)
+        let endDelay = schedule.nextTickDelay(at: nearEnd, in: window)
+        #expect(abs(endDelay - 0.205) < 0.001)
+    }
+
+    @Test func menuBarIconQuantizesAndCachesByBucketAndStage() {
+        MenuBarCircleImage.clearCache()
+        #expect(MenuBarCircleImage.bucket(for: -0.5) == 0)
+        #expect(MenuBarCircleImage.bucket(for: 0.254) == 25)
+        #expect(MenuBarCircleImage.bucket(for: 0.259) == 25)
+        #expect(MenuBarCircleImage.bucket(for: 1.5) == 100)
+
+        let first = MenuBarCircleImage.image(bucket: 25, stage: .running)
+        let second = MenuBarCircleImage.image(bucket: 25, stage: .running)
+        let differentStage = MenuBarCircleImage.image(bucket: 25, stage: .warning)
+        let differentBucket = MenuBarCircleImage.image(bucket: 26, stage: .running)
+        #expect(first === second)
+        #expect(first !== differentStage)
+        #expect(first !== differentBucket)
     }
 
     private func makeProfile(cycle: TimeInterval = 60) -> TimerProfile {

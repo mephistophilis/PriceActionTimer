@@ -7,7 +7,67 @@
 
 import Foundation
 
-enum MarketSchedulePreset: String, CaseIterable, Identifiable {
+nonisolated enum DurationFormatting {
+    /// Human-readable cycle/remaining duration, e.g. `45s`, `5m`, `1m 30s`, `2h 15m`.
+    static func humanReadable(_ seconds: TimeInterval, compactSpacing: Bool = false) -> String {
+        let totalSeconds = Int(max(seconds, 0))
+        let hours = totalSeconds / 3600
+        let minutes = (totalSeconds % 3600) / 60
+        let secs = totalSeconds % 60
+        let sep = compactSpacing ? "" : " "
+
+        if hours > 0 {
+            if minutes == 0 && secs == 0 {
+                return "\(hours)h"
+            }
+            if secs == 0 {
+                return "\(hours)h\(sep)\(minutes)m"
+            }
+            return "\(hours)h\(sep)\(minutes)m\(sep)\(secs)s"
+        }
+        if minutes == 0 {
+            return "\(secs)s"
+        }
+        if secs == 0 {
+            return "\(minutes)m"
+        }
+        return "\(minutes)m\(sep)\(secs)s"
+    }
+
+    /// Digital countdown label, e.g. `04:55` or `1:05:00` when >= 1 hour.
+    static func digitalCountdown(_ seconds: TimeInterval) -> String {
+        let totalSeconds = Int(ceil(max(seconds, 0)))
+        let hours = totalSeconds / 3600
+        let minutes = (totalSeconds % 3600) / 60
+        let secs = totalSeconds % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, secs)
+        }
+        return String(format: "%02d:%02d", minutes, secs)
+    }
+
+    /// Relative wait duration until next market open, e.g. `42m`, `1h 15m`, `2d 1h`.
+    static func relativeWait(_ seconds: TimeInterval) -> String {
+        let totalSeconds = max(0, Int(ceil(seconds)))
+        if totalSeconds < 60 {
+            return "\(totalSeconds)s"
+        }
+        let totalMinutes = (totalSeconds + 59) / 60
+        let days = totalMinutes / (24 * 60)
+        let hours = (totalMinutes % (24 * 60)) / 60
+        let minutes = totalMinutes % 60
+
+        if days > 0 {
+            return hours > 0 ? "\(days)d \(hours)h" : "\(days)d"
+        }
+        if hours > 0 {
+            return minutes > 0 ? "\(hours)h \(minutes)m" : "\(hours)h"
+        }
+        return "\(minutes)m"
+    }
+}
+
+nonisolated enum MarketSchedulePreset: String, CaseIterable, Identifiable, Sendable {
     case usFutures23h
     case usEquities23h
     case usRegular
@@ -81,7 +141,7 @@ enum MarketSchedulePreset: String, CaseIterable, Identifiable {
     }
 }
 
-struct TimerProfile: Identifiable, Equatable, Codable {
+nonisolated struct TimerProfile: Identifiable, Equatable, Codable, Sendable {
     let id: UUID
     var cycleDuration: TimeInterval
     var warningLeadTime: TimeInterval
@@ -169,6 +229,10 @@ struct TimerProfile: Identifiable, Equatable, Codable {
         return profile
     }
 
+    var cycleLabel: String {
+        DurationFormatting.humanReadable(cycleDuration, compactSpacing: true)
+    }
+
     func timeRangeDescription(calendar: Calendar = .current) -> String {
         guard let startMinutes = Self.minutesSinceMidnight(watchStart),
               let endMinutes = Self.minutesSinceMidnight(watchEnd) else {
@@ -190,16 +254,6 @@ struct TimerProfile: Identifiable, Equatable, Codable {
 
     func generatedName(calendar: Calendar = .current) -> String {
         let timeRange = timeRangeDescription(calendar: calendar)
-        let minutes = Int(cycleDuration) / 60
-        let seconds = Int(cycleDuration) % 60
-        let cycle: String
-        if minutes > 0 && seconds > 0 {
-            cycle = "\(minutes)m\(seconds)s"
-        } else if minutes > 0 {
-            cycle = "\(minutes)m"
-        } else {
-            cycle = "\(seconds)s"
-        }
-        return "\(cycle) · Warn \(Int(warningLeadTime))s · \(timeRange)"
+        return "\(cycleLabel) · Warn \(Int(warningLeadTime))s · \(timeRange)"
     }
 }

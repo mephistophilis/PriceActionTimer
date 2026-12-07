@@ -1,7 +1,7 @@
 import Foundation
 
 /// The shared calendar rules for starting timers and aligning their cycles.
-struct TimerSchedule {
+nonisolated struct TimerSchedule: Sendable {
     let profile: TimerProfile
 
     private var calendar: Calendar {
@@ -28,23 +28,58 @@ struct TimerSchedule {
         return nil
     }
 
-    func nextStart(after date: Date) -> Date? {
-        if activeWindow(at: date) != nil { return date }
+    /// Returns the active window if currently open, otherwise the next upcoming session window.
+    func nextWindow(after date: Date) -> DateInterval? {
+        if let active = activeWindow(at: date) { return active }
 
         let today = calendar.startOfDay(for: date)
         // Include the same weekday next week when today's window has closed.
         for offset in 0...7 {
             guard let day = calendar.date(byAdding: .day, value: offset, to: today),
                   let window = window(startingOn: day), window.start > date else { continue }
-            return window.start
+            return window
         }
         return nil
+    }
+
+    func nextStart(after date: Date) -> Date? {
+        if activeWindow(at: date) != nil { return date }
+        return nextWindow(after: date)?.start
     }
 
     func cycleDeadline(at date: Date, in window: DateInterval) -> Date {
         let elapsed = date.timeIntervalSince(window.start)
         let cycle = floor(elapsed / profile.cycleDuration) + 1
         return min(window.start.addingTimeInterval(cycle * profile.cycleDuration), window.end)
+    }
+
+    /// Computes the optimal delay until the next meaningful state change (integer-second boundary,
+    /// warning threshold, final-5s threshold, or cycle close).
+    func nextTickDelay(at date: Date, in window: DateInterval) -> TimeInterval {
+        let deadline = cycleDeadline(at: date, in: window)
+        let remaining = deadline.timeIntervalSince(date)
+        guard remaining > 0 else { return 0.02 }
+
+        let warningThreshold = max(profile.warningLeadTime, TimerWarning.finalSecondsThreshold)
+        let finalThreshold = TimerWarning.finalSecondsThreshold
+
+        var candidates: [TimeInterval] = [remaining]
+
+        // Align to the next displayed whole-second boundary (where ceil(remaining) decrements).
+        let fractional = remaining.truncatingRemainder(dividingBy: 1)
+        let toNextSecond = fractional > 0.02 ? fractional : 1.0
+        candidates.append(toNextSecond)
+
+        if remaining > warningThreshold {
+            candidates.append(remaining - warningThreshold)
+        }
+        if remaining > finalThreshold {
+            candidates.append(remaining - finalThreshold)
+        }
+
+        let shortest = candidates.min() ?? remaining
+        // Tiny 5ms margin ensures wall time has crossed the boundary when the timer fires.
+        return max(0.02, shortest + 0.005)
     }
 
     private func window(startingOn day: Date) -> DateInterval? {

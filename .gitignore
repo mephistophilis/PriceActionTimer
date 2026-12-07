@@ -126,7 +126,4 @@ Temporary Items
 *.temp
 *.log
 
-# Project specific
-fix_notifications.sh
-
 .claude/
