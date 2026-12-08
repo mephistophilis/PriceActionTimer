@@ -15,6 +15,7 @@ struct TimerStoreTests {
         source.isEnabled = isEnabled
         source.watchStart = DateComponents(hour: 8, minute: 15)
         source.watchEnd = DateComponents(hour: 17, minute: 45)
+        source.regularOpen = DateComponents(hour: 9, minute: 30)
         source.enabledWeekdays = [2, 4, 6]
         source.timezoneIdentifier = "America/New_York"
         source.skipUSMarketHolidays = true
@@ -32,6 +33,7 @@ struct TimerStoreTests {
         #expect(clone.isEnabled == source.isEnabled)
         #expect(clone.watchStart == source.watchStart)
         #expect(clone.watchEnd == source.watchEnd)
+        #expect(clone.regularOpen == source.regularOpen)
         #expect(clone.enabledWeekdays == source.enabledWeekdays)
         #expect(clone.timezoneIdentifier == source.timezoneIdentifier)
         #expect(clone.skipUSMarketHolidays == source.skipUSMarketHolidays)

@@ -146,6 +146,7 @@ final class TimerStore: ObservableObject {
             isEnabled: source.isEnabled,
             watchStart: source.watchStart,
             watchEnd: source.watchEnd,
+            regularOpen: source.regularOpen,
             enabledWeekdays: source.enabledWeekdays,
             timezoneIdentifier: source.timezoneIdentifier,
             skipUSMarketHolidays: source.skipUSMarketHolidays,

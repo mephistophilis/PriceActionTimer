@@ -489,30 +489,57 @@ struct PriceActionTimerTests {
         #expect(rthSchedule.nextStart(after: date("2026-11-26T15:00:00Z")) == date("2026-11-27T14:30:00Z"))
     }
 
-    @Test func higherTimeframeAlertsTagWarningsAndRouteDistinctInitialSound() {
-        var profile = makeProfile(cycle: 300) // 5m
+    @Test func higherTimeframeAlertsAnchorToOpenTimeAndRouteDistinctInitialSound() {
+        var profile = makeProfile(cycle: 300) // 5m, default Open 09:30 UTC
         profile.higherTimeframeAlertMinutes = [15, 60]
 
         var warnings: [TimerWarning] = []
         let manager = TimerManager(profile: profile, notify: { warnings.append($0) })
 
-        // Closing 09:35 (regular 5m bar)
+        // Closing 09:35 (5m after 09:30 open -> regular 5m bar)
         manager.update(at: date("2026-09-02T09:34:50Z"))
         #expect(manager.closingHigherTimeframeMinutes == nil)
         #expect(manager.higherTimeframeBadge == nil)
         #expect(warnings.last?.higherTimeframeMinutes == nil)
 
-        // Closing 09:45 (15m bar close)
+        // Closing 09:45 (15m after 09:30 open)
         manager.update(at: date("2026-09-02T09:44:50Z"))
         #expect(manager.closingHigherTimeframeMinutes == 15)
         #expect(manager.higherTimeframeBadge == "15m")
         #expect(warnings.last?.higherTimeframeMinutes == 15)
 
-        // Closing 10:00 (60m bar close overrides 15m as the larger timeframe)
+        // Closing 10:00 (30m after 09:30 open -> 15m only, NOT 1h!)
         manager.update(at: date("2026-09-02T09:59:50Z"))
+        #expect(manager.closingHigherTimeframeMinutes == 15)
+        #expect(manager.higherTimeframeBadge == "15m")
+        #expect(warnings.last?.higherTimeframeMinutes == 15)
+
+        // Closing 10:30 (60m after 09:30 open -> 1h!)
+        manager.update(at: date("2026-09-02T10:29:50Z"))
         #expect(manager.closingHigherTimeframeMinutes == 60)
         #expect(manager.higherTimeframeBadge == "1h")
         #expect(warnings.last?.higherTimeframeMinutes == 60)
+
+        // Custom 10:30 open -> 11:00 is 15m, 11:30 is 1h; custom 10:05 open -> 10:20 is 15m, 11:05 is 1h
+        var open1030 = makeProfile(cycle: 300)
+        open1030.watchStart = DateComponents(hour: 10, minute: 30)
+        open1030.higherTimeframeAlertMinutes = [15, 60]
+        let m1030 = TimerManager(profile: open1030, notify: { _ in })
+        m1030.update(at: date("2026-09-02T10:59:50Z"))
+        #expect(m1030.closingHigherTimeframeMinutes == 15)
+        m1030.update(at: date("2026-09-02T11:29:50Z"))
+        #expect(m1030.closingHigherTimeframeMinutes == 60)
+
+        var open1005 = makeProfile(cycle: 300)
+        open1005.watchStart = DateComponents(hour: 10, minute: 5)
+        open1005.higherTimeframeAlertMinutes = [15, 60]
+        let m1005 = TimerManager(profile: open1005, notify: { _ in })
+        m1005.update(at: date("2026-09-02T10:14:50Z")) // 10m after 10:05 -> not 15m
+        #expect(m1005.closingHigherTimeframeMinutes == nil)
+        m1005.update(at: date("2026-09-02T10:19:50Z")) // 15m after 10:05 -> 15m
+        #expect(m1005.closingHigherTimeframeMinutes == 15)
+        m1005.update(at: date("2026-09-02T11:04:50Z")) // 60m after 10:05 -> 1h
+        #expect(m1005.closingHigherTimeframeMinutes == 60)
 
         // Verify sound routing uses higherTimeframeSoundName on initial warning and finalSecondsSoundName at 5s
         let suiteName = "HTFSoundTests.\(UUID().uuidString)"
@@ -531,7 +558,50 @@ struct PriceActionTimerTests {
         #expect(played == ["Glass", "Hero", "Ping"])
     }
 
-    @Test func legacyProfileJSONDecodesWithoutNewOptionalFields() throws {
+    @Test func us23HourRegularOpenAnchorResets15mAnd1hAlignmentAt0930ET() {
+        // CME 23h (18:00 - 17:00 +1d ET) with default regularOpen = 09:30 ET (EDT = UTC-4 in Sept)
+        var profile5m = makeProfile(cycle: 300)
+        profile5m.apply(preset: .usFutures23h)
+        profile5m.higherTimeframeAlertMinutes = [15, 60]
+        #expect(profile5m.regularOpen == DateComponents(hour: 9, minute: 30))
+
+        let manager5m = TimerManager(profile: profile5m, notify: { _ in })
+
+        // Overnight Globex anchored to 18:00 EDT: 19:00 EDT (23:00Z) closes 1h; 09:00 EDT (13:00Z) closes 1h
+        manager5m.update(at: date("2026-09-06T22:59:50Z")) // Sun 18:59:50 EDT -> 19:00 EDT
+        #expect(manager5m.closingHigherTimeframeMinutes == 60)
+        manager5m.update(at: date("2026-09-07T12:59:50Z")) // Mon 08:59:50 EDT -> 09:00 EDT
+        #expect(manager5m.closingHigherTimeframeMinutes == 60)
+        // Last pre-open bar closing 09:30 EDT (15h30m from 18:00) -> 15m stub, not 1h
+        manager5m.update(at: date("2026-09-07T13:29:50Z")) // Mon 09:29:50 EDT -> 09:30 EDT
+        #expect(manager5m.closingHigherTimeframeMinutes == 15)
+
+        // From 09:30 EDT official open onward: anchor resets to 09:30 EDT!
+        manager5m.update(at: date("2026-09-07T13:44:50Z")) // Mon 09:44:50 EDT -> 09:45 EDT (15m)
+        #expect(manager5m.closingHigherTimeframeMinutes == 15)
+        manager5m.update(at: date("2026-09-07T13:59:50Z")) // Mon 09:59:50 EDT -> 10:00 EDT (30m -> 15m, NOT 1h!)
+        #expect(manager5m.closingHigherTimeframeMinutes == 15)
+        manager5m.update(at: date("2026-09-07T14:29:50Z")) // Mon 10:29:50 EDT -> 10:30 EDT (1h!)
+        #expect(manager5m.closingHigherTimeframeMinutes == 60)
+        manager5m.update(at: date("2026-09-07T15:29:50Z")) // Mon 11:29:50 EDT -> 11:30 EDT (1h!)
+        #expect(manager5m.closingHigherTimeframeMinutes == 60)
+
+        // Primary 1h cycle also resets at 09:30 EDT official open (09:00->09:30 stub, then 09:30->10:30->11:30)
+        var profile1h = profile5m
+        profile1h.cycleDuration = 3600
+        let manager1h = TimerManager(profile: profile1h, notify: { _ in })
+        manager1h.update(at: date("2026-09-07T12:30:00Z")) // Mon 08:30 EDT -> 30m until 09:00 EDT
+        #expect(manager1h.remainingTime == 1800)
+        manager1h.update(at: date("2026-09-07T13:10:00Z")) // Mon 09:10 EDT -> 20m until 09:30 EDT anchor
+        #expect(manager1h.remainingTime == 1200)
+        manager1h.update(at: date("2026-09-07T13:30:00Z")) // Mon 09:30 EDT -> full 60m until 10:30 EDT
+        #expect(manager1h.remainingTime == 3600)
+        manager1h.update(at: date("2026-09-07T14:30:00Z")) // Mon 10:30 EDT -> full 60m until 11:30 EDT
+        #expect(manager1h.remainingTime == 3600)
+    }
+
+    @Test func legacyProfileJSONMigrates23hRegularOpenAndPreservesExplicitNil() throws {
+        // Legacy CME 23h JSON (no regularOpen key) migrates to 09:30 ET regular open anchor
         let legacyJSON = """
         {
           "id": "EFCC4EE8-56A6-4535-9484-AFD13ECD4112",
@@ -544,11 +614,18 @@ struct PriceActionTimerTests {
           "timezoneIdentifier": "America/New_York"
         }
         """
-        let decoded = try JSONDecoder().decode(TimerProfile.self, from: Data(legacyJSON.utf8))
+        var decoded = try JSONDecoder().decode(TimerProfile.self, from: Data(legacyJSON.utf8))
         #expect(decoded.cycleDuration == 300)
         #expect(decoded.skipUSMarketHolidays == false)
         #expect(decoded.higherTimeframeAlertMinutes.isEmpty)
         #expect(decoded.isOvernightWindow)
+        #expect(decoded.regularOpen == DateComponents(hour: 9, minute: 30))
+
+        // Explicitly disabling regularOpen persists as null and does not re-migrate on reload
+        decoded.regularOpen = nil
+        let encoded = try JSONEncoder().encode(decoded)
+        let reloaded = try JSONDecoder().decode(TimerProfile.self, from: encoded)
+        #expect(reloaded.regularOpen == nil)
     }
 
     private func makeProfile(cycle: TimeInterval = 60) -> TimerProfile {

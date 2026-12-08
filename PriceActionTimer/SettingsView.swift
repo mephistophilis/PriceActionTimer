@@ -541,6 +541,40 @@ struct SettingsView: View {
 
                     Divider().padding(.leading, 12)
                     SettingsRow(
+                        title: "Regular open anchor",
+                        subtitle: profile.wrappedValue.regularOpen != nil
+                            ? "Resets 15m / 1h bar alignment at official open"
+                            : "Uses Open time as the bar alignment anchor"
+                    ) {
+                        HStack(spacing: 8) {
+                            if profile.wrappedValue.regularOpen != nil {
+                                DatePicker(
+                                    "",
+                                    selection: regularOpenDateBinding(for: profile),
+                                    displayedComponents: .hourAndMinute
+                                )
+                                .labelsHidden()
+                                .datePickerStyle(.compact)
+                            }
+                            Toggle(
+                                "Regular open anchor",
+                                isOn: Binding(
+                                    get: { profile.wrappedValue.regularOpen != nil },
+                                    set: { isEnabled in
+                                        var updated = profile.wrappedValue
+                                        updated.regularOpen = isEnabled ? DateComponents(hour: 9, minute: 30) : nil
+                                        profile.wrappedValue = updated
+                                    }
+                                )
+                            )
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                        }
+                        .frame(width: controlWidth, alignment: .trailing)
+                    }
+
+                    Divider().padding(.leading, 12)
+                    SettingsRow(
                         title: "Skip US market holidays",
                         subtitle: usHolidaySubtitle
                     ) {
@@ -685,6 +719,22 @@ struct SettingsView: View {
         })
         timerStore.removeProfiles(at: offsets)
         ensureSelection()
+    }
+
+    private func regularOpenDateBinding(for profile: Binding<TimerProfile>) -> Binding<Date> {
+        Binding<Date>(
+            get: {
+                let comps = profile.wrappedValue.regularOpen ?? DateComponents(hour: 9, minute: 30)
+                return Calendar.current.date(from: comps)
+                    ?? Calendar.current.startOfDay(for: Date())
+            },
+            set: { newDate in
+                let parts = Calendar.current.dateComponents([.hour, .minute], from: newDate)
+                var updated = profile.wrappedValue
+                updated.regularOpen = DateComponents(hour: parts.hour, minute: parts.minute)
+                profile.wrappedValue = updated
+            }
+        )
     }
 
     private func dateBinding(for components: Binding<DateComponents>) -> Binding<Date> {

@@ -60,7 +60,7 @@ final class TimerManager: ObservableObject {
             remainingTime = nextRemaining
         }
 
-        let nextHTF = schedule.closingHigherTimeframeMinutes(for: deadline)
+        let nextHTF = schedule.closingHigherTimeframeMinutes(for: deadline, in: window)
         if closingHigherTimeframeMinutes != nextHTF {
             closingHigherTimeframeMinutes = nextHTF
         }

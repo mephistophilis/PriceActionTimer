@@ -131,6 +131,16 @@ nonisolated enum MarketSchedulePreset: String, CaseIterable, Identifiable, Senda
         }
     }
 
+    /// Official regular-session open time used to reset 15m/1h alignment inside 23h sessions.
+    var regularOpen: DateComponents? {
+        switch self {
+        case .usFutures23h, .usEquities23h:
+            return DateComponents(hour: 9, minute: 30)
+        case .usRegular:
+            return nil
+        }
+    }
+
     static func matching(_ profile: TimerProfile) -> MarketSchedulePreset? {
         allCases.first { preset in
             profile.timezoneIdentifier == preset.timezoneIdentifier
@@ -150,6 +160,8 @@ nonisolated struct TimerProfile: Identifiable, Equatable, Codable, Sendable {
     var isEnabled: Bool
     var watchStart: DateComponents
     var watchEnd: DateComponents
+    /// Optional official/regular market open inside a wider (e.g. 23h) window that resets bar/HTF alignment.
+    var regularOpen: DateComponents?
     var enabledWeekdays: Set<Int> // 1 = Sunday, 2 = Monday, ..., 7 = Saturday
     var timezoneIdentifier: String // Timezone identifier, e.g., "America/New_York"
     var skipUSMarketHolidays: Bool
@@ -163,6 +175,7 @@ nonisolated struct TimerProfile: Identifiable, Equatable, Codable, Sendable {
         case isEnabled
         case watchStart
         case watchEnd
+        case regularOpen
         case enabledWeekdays
         case timezoneIdentifier
         case skipUSMarketHolidays
@@ -208,6 +221,7 @@ nonisolated struct TimerProfile: Identifiable, Equatable, Codable, Sendable {
         enabledWeekdays = preset.enabledWeekdays
         watchStart = preset.watchStart
         watchEnd = preset.watchEnd
+        regularOpen = preset.regularOpen
     }
 
     init(
@@ -217,6 +231,7 @@ nonisolated struct TimerProfile: Identifiable, Equatable, Codable, Sendable {
         isEnabled: Bool = true,
         watchStart: DateComponents = DateComponents(hour: 9, minute: 30),
         watchEnd: DateComponents = DateComponents(hour: 16, minute: 0),
+        regularOpen: DateComponents? = nil,
         enabledWeekdays: Set<Int> = [2, 3, 4, 5, 6], // Mon-Fri by default
         timezoneIdentifier: String = TimeZone.current.identifier,
         skipUSMarketHolidays: Bool = false,
@@ -228,6 +243,7 @@ nonisolated struct TimerProfile: Identifiable, Equatable, Codable, Sendable {
         self.isEnabled = isEnabled
         self.watchStart = watchStart
         self.watchEnd = watchEnd
+        self.regularOpen = regularOpen
         self.enabledWeekdays = enabledWeekdays
         self.timezoneIdentifier = timezoneIdentifier
         self.skipUSMarketHolidays = skipUSMarketHolidays
@@ -246,6 +262,30 @@ nonisolated struct TimerProfile: Identifiable, Equatable, Codable, Sendable {
         timezoneIdentifier = try container.decode(String.self, forKey: .timezoneIdentifier)
         skipUSMarketHolidays = try container.decodeIfPresent(Bool.self, forKey: .skipUSMarketHolidays) ?? false
         higherTimeframeAlertMinutes = try container.decodeIfPresent(Set<Int>.self, forKey: .higherTimeframeAlertMinutes) ?? []
+
+        if container.contains(.regularOpen) {
+            regularOpen = try container.decodeIfPresent(DateComponents.self, forKey: .regularOpen)
+        } else {
+            // Migrate previously saved US 23h profiles to default 09:30 ET official-open anchor.
+            regularOpen = nil
+            regularOpen = MarketSchedulePreset.matching(self)?.regularOpen
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(cycleDuration, forKey: .cycleDuration)
+        try container.encode(warningLeadTime, forKey: .warningLeadTime)
+        try container.encode(isEnabled, forKey: .isEnabled)
+        try container.encode(watchStart, forKey: .watchStart)
+        try container.encode(watchEnd, forKey: .watchEnd)
+        // Always write regularOpen (including explicit null) so user-disabled anchors stay disabled on reload.
+        try container.encode(regularOpen, forKey: .regularOpen)
+        try container.encode(enabledWeekdays, forKey: .enabledWeekdays)
+        try container.encode(timezoneIdentifier, forKey: .timezoneIdentifier)
+        try container.encode(skipUSMarketHolidays, forKey: .skipUSMarketHolidays)
+        try container.encode(higherTimeframeAlertMinutes, forKey: .higherTimeframeAlertMinutes)
     }
 
     static let initial = TimerProfile(
@@ -262,6 +302,9 @@ nonisolated struct TimerProfile: Identifiable, Equatable, Codable, Sendable {
         var profile = self
         profile.cycleDuration = cycleDuration.isFinite ? min(max(60, cycleDuration), 86400) : 60
         profile.warningLeadTime = warningLeadTime.isFinite ? min(max(3, warningLeadTime), profile.cycleDuration) : 10
+        if let anchor = regularOpen, Self.minutesSinceMidnight(anchor) == nil {
+            profile.regularOpen = nil
+        }
         profile.higherTimeframeAlertMinutes = Set(
             higherTimeframeAlertMinutes.filter { Self.supportedHigherTimeframeMinutes.contains($0) }
         )
